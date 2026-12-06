@@ -59,6 +59,14 @@ export type Env = {
    * to INGESTOR_QUEUE when unset.
    */
   LIS_INGESTOR_QUEUE?: Queue
+  /**
+   * Ingestor queue for Congress (GovInfo) bills, so a cutover's first ingests
+   * never hold up LegiScan's. Each ingest reads a Bill Status file and its
+   * roll calls, and downloads every text's PDF, through clients that pace
+   * per isolate, so run this queue's consumer at max_concurrency = 1. Falls
+   * back to INGESTOR_QUEUE when unset.
+   */
+  GOVINFO_INGESTOR_QUEUE?: Queue
   ADMIN_SECRET: string
   OPERATOR_NAME: string
   RESEND_API_KEY?: string
@@ -121,6 +129,14 @@ export type BillMessage = {
   forceAI?: boolean  // propagate to tenant notification so tenant re-runs AI even if text unchanged
   interactive?: boolean  // relay from tenant promote-bill request; false = background
   skipFetch?: boolean  // skip LegiScan getBill API call; use existing DB data + download text from state_link
+  /**
+   * With `skipFetch`: download only these documents of the bill, not every one
+   * with no r2_key. The missing-texts sweep names the texts it picked, so a
+   * sibling whose earlier download failed isn't tried again. Absent (every other
+   * sender, and a message queued before this field existed) means bill-wide;
+   * an empty list means none.
+   */
+  docIds?: number[]
   /**
    * Re-download bill text even when an r2_key is already stored. Both download
    * guards otherwise skip a document that has text, which makes a corrective

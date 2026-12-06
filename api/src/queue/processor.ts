@@ -25,6 +25,7 @@ import { resolveStoredHandle } from '../lib/storedHandle'
 import type { AppDb, Env, TenantQueueMessage } from '../types'
 import type { BatchItem } from 'drizzle-orm/batch'
 import { errorText } from '../../../shared/errorText'
+import { settleStaleKeywordBill, tellCentralMatchTypes } from '../lib/staleKeywordMatch'
 
 class AiShedError extends Error {
   constructor(
@@ -114,22 +115,31 @@ export function shedRetryDelay(baseSeconds: number, attempts: number): number {
 
 async function recordShedAttempt(
   db: AppDb,
-  billId: string,
+  msg: TenantQueueMessage,
   attempts: number,
   err: AiShedError,
 ): Promise<void> {
   const detail = err.detail ? ` — ${err.detail}` : ''
   const note = `AI provider shed (attempt ${attempts}, status ${err.status ?? 'unknown'}); will retry${detail}`
+  // The match the shed delivery brought, on a bill that had none. A shed throws
+  // before the upsert that would store it, and the AI heal retries only bills
+  // that match (lib/healStalledAi.ts), so without it a bill that matched in a
+  // shed delivery is never analyzed. Its source goes with it, as the upsert
+  // keeps it until the match is recorded. A group analysis brings no match.
+  const match = msg.matchType && !msg.groupAnalysis ? {
+    matchType: sql`COALESCE(${bills.matchType}, ${msg.matchType})`,
+    ...(msg.matchProvenance ? { matchProvenance: sql`CASE WHEN ${bills.matchType} IS NULL AND ${bills.newMatchAt} IS NULL THEN ${msg.matchProvenance} ELSE ${bills.matchProvenance} END` } : {}),
+  } : {}
   try {
     // Deliberately does NOT touch lastAiTextHash, matching the transient-failure
     // branch of the upsert: the next pass must retry rather than dedup itself
     // into permanent silence. A later success clears aiError.
     await db.update(bills)
-      .set({ aiAttemptedAt: nowDb(), aiError: note.slice(0, 300) })
-      .where(inArray(bills.externalId, handleForms(billId)))
+      .set({ aiAttemptedAt: nowDb(), aiError: note.slice(0, 300), ...match })
+      .where(inArray(bills.externalId, handleForms(msg.billId)))
       .run()
   } catch (recordErr) {
-    console.error(`[processor] could not record shed for ${billId}:`, recordErr)
+    console.error(`[processor] could not record shed for ${msg.billId}:`, recordErr)
   }
 }
 
@@ -187,7 +197,7 @@ export async function processQueue(
       message.ack()
     } catch (err) {
       if (err instanceof AiShedError) {
-        await recordShedAttempt(db, message.body.billId, message.attempts, err)
+        await recordShedAttempt(db, message.body, message.attempts, err)
         console.warn(
           `[processor] AI gateway shed for ${message.body.billId}`
           + ` (status ${err.status ?? 'unknown'})`
@@ -333,6 +343,32 @@ function storedIsNewer(incoming: SQL | string): SQL<number> {
 }
 
 /**
+ * A bill held as a keyword match that central has stopped matching: the admin keyword resync's rule
+ * (lib/staleKeywordMatch.ts). With no engagement and no priority it goes to null (monitored only);
+ * with either it becomes 'manual', and central is told so it keeps the bill. Its analysis is left as
+ * it is: AI never re-runs for a bill with no match type, and a manual bill keeps the one it had.
+ * Returns the match type now stored.
+ */
+async function settleStaleKeywordMatch(
+  env: Env,
+  db: AppDb,
+  bill: { id: string; externalId: string },
+): Promise<'keyword' | 'manual' | null> {
+  // One statement decides and writes (lib/staleKeywordMatch.ts). No row back means the bill no
+  // longer held 'keyword', a concurrent promote, so what is stored now stands.
+  const [settled] = await settleStaleKeywordBill(db, bill.id)
+  if (!settled) {
+    return (await db.select({ matchType: bills.matchType }).from(bills).where(eq(bills.id, bill.id)).get())?.matchType ?? null
+  }
+  // Central is told only of a protect; its own decision already says null. A failure is logged,
+  // not thrown: it must not fail the delivery, which would retry the whole bill.
+  if (settled.matchType === 'manual') {
+    await tellCentralMatchTypes(env, [{ externalId: legacyHandle(bill.externalId), matchType: 'manual' }], 'processor')
+  }
+  return settled.matchType
+}
+
+/**
  * Store what central sent for the bill, and analyze it when it should be.
  * 'stale' when a full delivery read an older version than the one stored: it
  * stored none of that version, and recorded only its own changes
@@ -364,6 +400,22 @@ async function applyCentralBill(
     newMatchAt: bills.newMatchAt,
     matchProvenance: bills.matchProvenance,
   }).from(bills).where(eq(bills.externalId, msg.billId)).get()
+
+  // Central says it no longer matches a bill this tenant holds as a keyword match. Settle that
+  // before any path below, even one that returns early on an unchanged version: the label is
+  // central's decision, not a change in the bill.
+  if (existing && msg.matchType === null && !msg.groupAnalysis && existing.matchType === 'keyword') {
+    existing.matchType = await settleStaleKeywordMatch(env, db, { id: existing.id, externalId: msg.billId })
+  }
+
+  // A bill stored as manual is tracked whatever central says of its keywords, so a delivery that
+  // carries null for it is handled as 'manual': its new version is analyzed (the F5+B5 gate). This
+  // covers the delivery that just protected it, and the ones after it that still carry null: a
+  // retry after an AI shed, or central never having learned of the protect. Without it the version
+  // is stored unanalyzed and the next delivery skips it as unchanged, leaving the summary stale.
+  if (existing?.matchType === 'manual' && msg.matchType === null && !msg.groupAnalysis) {
+    msg = { ...msg, matchType: 'manual' }
+  }
 
   // Stub-only path: upsert metadata, mark as stub, skip text fetch + AI entirely
   if (msg.stubOnly) {
@@ -903,20 +955,32 @@ async function applyCentralBill(
       lastAiTextDocId: aiTextDocId,
       aiAttemptedAt: null,
       aiHealAttempts: 0,
+    } : msg.forceAI && !shouldRunAi && !hasFullText && !msg.groupAnalysis ? {
+      // A forceAI pass that declined to run AI because central holds no full
+      // text for the bill. Nothing failed: the bill is waiting for its text,
+      // and the delivery that brings the text analyzes it. So it is not
+      // stalled, and the pass is not an attempt: clear the stamp and the count.
+      //
+      // Stamping it instead (as this branch once did) hands the bill to
+      // healStalledAiBills(), which forces it again, finds no text again, and
+      // spends all five attempts within hours. The bill is then capped out
+      // before it ever had a text, and when the text does arrive and that
+      // delivery is shed, the heal no longer retries it.
+      //
+      // A group analysis is left to the branch below: the stamp is also the
+      // claim lib/companionAnalysis.ts queues it by, and clearing that would
+      // let every delivery in the group queue it again.
+      aiAttemptedAt: null,
+      aiError: null,
+      aiHealAttempts: 0,
     } : msg.forceAI && !shouldRunAi ? {
-      // A forceAI pass that declined to run AI — no full text in central, or a
-      // demo tenant. It produced no result, no skip reason and no error, so
-      // without this branch the row keeps whatever ai_attempted_at it already had.
-      //
-      // That matters because healStalledAiBills() selects on
-      // `ai_attempted_at < now - HEAL_MIN_AGE_MS`, and a stub with no text is
-      // exactly the population it targets. Leaving the timestamp stale means the
-      // heal re-selects the same bill on the very next hourly run: all five
-      // attempts burn in five consecutive hours with none of the spacing the
-      // floor exists to provide, and the bill is then capped out forever.
-      //
-      // A pass that declined is still an attempt. Stamping it is what lets the
-      // selection predicate observe the attempt and space the next one.
+      // Any other forceAI pass that declined to run AI: a demo tenant's (one
+      // with no text takes the branch above), or a group analysis with no
+      // full text. It produced no result, no skip
+      // reason and no error, so without this branch the row keeps whatever
+      // ai_attempted_at it already had, and healStalledAiBills(), which
+      // selects on `ai_attempted_at < now - HEAL_MIN_AGE_MS`, would see an
+      // attempt that never ages. Stamping it lets the heal see the attempt.
       //
       // Deliberately scoped to msg.forceAI: an ordinary metadata-only or
       // stub-only pass was never trying to run AI, and stamping ai_attempted_at
@@ -935,7 +999,9 @@ async function applyCentralBill(
   // running the model again if it ran (its result went down with the batch). Apart, a write that failed after
   // the bill's upsert left the rest of the version missing, and the redelivery was skipped as unchanged.
   //
-  // Nothing before the batch writes (bar a cut-off count, above), and what runs after it (the calendar here,
+  // Nothing before the batch writes (bar a cut-off count, above, and the settle of a keyword match
+  // central no longer holds, at the top of applyCentralBill: one idempotent statement, so a redelivery
+  // finds the row already settled), and what runs after it (the calendar here,
   // and the companion and title-key syncs in processCentralNotification) runs on the skip path too, so a
   // redelivery after the commit still does it.
   const isNew = !existing
@@ -1109,7 +1175,7 @@ async function recordStaleDelivery(
       statements.push(
         db.insert(feedEvents).values({
           id: crypto.randomUUID(), type: ch.changeType, billId, userId: 'system',
-          metadata: hearingEventMetadata(ch),
+          metadata: hearingEventRecord(ch, hearingUid(msg.billId, ch.identityKey, msg.tenantId)),
           createdAt: writtenAt,
         }),
         noteLegislativeEvent(db, billId, writtenAt),
@@ -1119,9 +1185,32 @@ async function recordStaleDelivery(
   if (statements.length > 0) await db.batch(statements as [BatchItem<'sqlite'>, ...BatchItem<'sqlite'>[]])
 }
 
-/** A hearing event's metadata, as both the calendar reconcile and a stale delivery write it. */
+/**
+ * A hearing's four described fields, as a hearing event's metadata holds them. The dedupe in reconcileCalendar
+ * compares these, never the stored string, so the uid a newer event also stores can't tell two announcements apart.
+ */
 function hearingEventMetadata(ch: { date: string | null, time: string | null, location: string | null, description: string | null }): string {
   return JSON.stringify({ date: ch.date, time: ch.time, location: ch.location, description: ch.description })
+}
+
+/**
+ * A hearing event's metadata, as both the calendar reconcile and a stale delivery write it: the four fields, and the
+ * uid of the hearing's calendar row, by which short-notice hearing alerts (lib/hearingAlerts.ts) find the hearing
+ * after its row has changed. A hearing_changed written by the reconcile also carries `prevDate` and `prevTime`, the
+ * row's date and time before the write. A stale delivery has no such row to read (the row it would find is a newer
+ * delivery's, not what this change moved from), so its hearing_changed carries none and the alert looks up the hearing's
+ * earlier event instead.
+ */
+function hearingEventRecord(
+  ch: { date: string | null, time: string | null, location: string | null, description: string | null },
+  uid: string,
+  movedFrom?: { date: string | null, time: string | null },
+): string {
+  return JSON.stringify({
+    date: ch.date, time: ch.time, location: ch.location, description: ch.description, uid,
+    // A hearing_changed also names the date and time the row had before it, which the alert judges a move by.
+    ...(movedFrom ? { prevDate: movedFrom.date, prevTime: movedFrom.time } : {}),
+  })
 }
 
 async function reconcileCalendar(
@@ -1199,7 +1288,7 @@ async function reconcileCalendar(
         type: ch.changeType,
         billId: billInternalId,
         userId: 'system',
-        metadata: hearingEventMetadata(ch),
+        metadata: hearingEventRecord(ch, uid, ch.changeType === 'hearing_changed' && prior ? prior : undefined),
         createdAt: writtenAt,
       })),
       noteLegislativeEvent(db, billInternalId, writtenAt),
@@ -1218,7 +1307,12 @@ async function reconcileCalendar(
       }
       const announced = await db.select({ id: feedEvents.id }).from(feedEvents).where(and(
         eq(feedEvents.billId, billInternalId), eq(feedEvents.type, ch.changeType),
-        eq(feedEvents.metadata, hearingEventMetadata(ch)), sql`${feedEvents.createdAt} >= ${prior.updatedAt}`,
+        // The four fields, each read out of the metadata, which a newer event also gives its uid.
+        sql`json_extract(${feedEvents.metadata}, '$.date') IS ${ch.date ?? null}`,
+        sql`json_extract(${feedEvents.metadata}, '$.time') IS ${ch.time ?? null}`,
+        sql`json_extract(${feedEvents.metadata}, '$.location') IS ${ch.location ?? null}`,
+        sql`json_extract(${feedEvents.metadata}, '$.description') IS ${ch.description ?? null}`,
+        sql`${feedEvents.createdAt} >= ${prior.updatedAt}`,
       )).get()
       if (!announced) left.push(ch)
     }
@@ -1411,8 +1505,8 @@ function billUpsert(db: AppDb, id: string, data: Record<string, unknown>, now: s
       set: {
         ...updateFields,
         matchType: sql`CASE WHEN ${bills.matchType} = 'manual' THEN 'manual' WHEN excluded.match_type IS NOT NULL THEN excluded.match_type ELSE ${bills.matchType} END`,
-        // Central never changes a session slug once assigned, so a null (an
-        // older central, or a session it hasn't slugged yet) keeps the stored one.
+        // A null (an older central, or a session it hasn't slugged yet) keeps the stored slug.
+        // A cutover can swap two sessions' slugs, but a moved bill is sent the slug it already holds.
         sessionSlug: sql`COALESCE(excluded.session_slug, ${bills.sessionSlug})`,
         updatedAt: (updateFields as any).updatedAt ?? sql`updated_at`,
       },
