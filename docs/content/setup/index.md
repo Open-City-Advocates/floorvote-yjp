@@ -135,7 +135,7 @@ crons = ["0 * * * *"]
 Get `CF_ACCOUNT_ID` from `npx wrangler whoami`. See `central/wrangler.example.toml` for the complete template and optional bindings.
 
 > [!NOTE]
-> Older configs that reference `src/index-legiscan.ts` and `migrations-legiscan` still work as aliases for `src/index.ts` and `migrations`, so switch when convenient.
+> An older config that names a LegiScan-specific entry point or migrations folder must switch to `src/index.ts` and `migrations`. Those aliases were removed in v2026.12.0, so central will not build until it does.
 
 ### 3. Set central secrets
 
