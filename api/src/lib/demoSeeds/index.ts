@@ -1,11 +1,13 @@
 import type { DemoSeed } from './types'
 import { LAKE_MICHIGAN_SEED } from './lakeMichigan'
+import { LAKE_MICHIGAN_2026_03_SEED } from './lakeMichigan2026'
 import { OCA_DEMO_SEEDS } from '../../oca/demoSeeds' // OCA fork hook: DC demo seeds
 
 export type { DemoSeed } from './types'
 
 export const DEMO_SEEDS: Record<string, DemoSeed> = {
   'lake-michigan': LAKE_MICHIGAN_SEED,
+  'lake-michigan-2026-03': LAKE_MICHIGAN_2026_03_SEED,
   ...OCA_DEMO_SEEDS,
 }
 

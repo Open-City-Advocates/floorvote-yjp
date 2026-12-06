@@ -88,18 +88,36 @@ describe('every seed survives the snap without a past/future flip', () => {
 // perturbation — bumping demo-hearing-1 from 2 to 3 left every recomputing
 // assertion green.) So the offsets are pinned here as literals, which is what a
 // golden value has to be. Changing a seed offset must change this table too.
+const LAKE_MICHIGAN_OFFSETS: Record<string, number> = {
+  'lm-hearing-1': 9, 'lm-hearing-2': 5, 'lm-hearing-3': 2,
+  'lm-hearing-4': 13, 'lm-hearing-5': 18, 'lm-hearing-6': 26,
+  // One subcommittee hearing taking up three bills, a row per bill.
+  'lm-hearing-7': 11, 'lm-hearing-8': 11, 'lm-hearing-9': 11,
+  'lm-event-1': -5, 'lm-event-2': 3, 'lm-event-3': 16, 'lm-event-4': 40,
+  // Past entries — the calendar previously held only lm-event-1 behind today.
+  'lm-hearing-past-1': -27, 'lm-hearing-past-2': -6,
+  'lm-event-past-1': -29, 'lm-event-past-2': -18,
+  'lm-event-past-3': -33, 'lm-event-past-4': -47,
+}
+
+// The dated seed's calendar (#1138): real hearings on their real days, counted from its date,
+// March 6, 2026, so 5 is March 11 and -3 is March 3. Each id carries the day it must land on.
+const LAKE_MICHIGAN_2026_03_OFFSETS: Record<string, number> = {
+  'lm26-hearing-mi-hb5308-2026-03-11': 5,
+  'lm26-hearing-il-sb4025-2026-03-11': 5,
+  'lm26-hearing-wi-ab131-2026-03-05': -1, 'lm26-hearing-mi-sb0771-2026-03-03': -3,
+  'lm26-hearing-wi-sb628-2026-02-19': -15, 'lm26-hearing-wi-ab131-2026-02-18': -16,
+  'lm26-hearing-in-sb0006-2026-02-17': -17, 'lm26-hearing-in-sb0006-2026-02-10': -24,
+  'lm26-hearing-wi-ab131-2026-01-21': -44, 'lm26-hearing-in-sb0006-2026-01-08': -57,
+  'lm26-hearing-wi-sb628-2025-12-18': -78, 'lm26-hearing-in-sb0006-2025-12-11': -85,
+  'lm26-event-coalition-call-mar': 0, 'lm26-event-all-staff-mar': -4,
+  'lm26-event-sb0771-prep': -7, 'lm26-event-retreat': -22,
+  'lm26-event-coalition-call-feb': -28, 'lm26-event-board': -43,
+}
+
 const EXPECTED_OFFSETS: Record<string, Record<string, number>> = {
-  'lake-michigan': {
-    'lm-hearing-1': 9, 'lm-hearing-2': 5, 'lm-hearing-3': 2,
-    'lm-hearing-4': 13, 'lm-hearing-5': 18, 'lm-hearing-6': 26,
-    // One subcommittee hearing taking up three bills, a row per bill.
-    'lm-hearing-7': 11, 'lm-hearing-8': 11, 'lm-hearing-9': 11,
-    'lm-event-1': -5, 'lm-event-2': 3, 'lm-event-3': 16, 'lm-event-4': 40,
-    // Past entries — the calendar previously held only lm-event-1 behind today.
-    'lm-hearing-past-1': -27, 'lm-hearing-past-2': -6,
-    'lm-event-past-1': -29, 'lm-event-past-2': -18,
-    'lm-event-past-3': -33, 'lm-event-past-4': -47,
-  },
+  'lake-michigan': LAKE_MICHIGAN_OFFSETS,
+  'lake-michigan-2026-03': LAKE_MICHIGAN_2026_03_OFFSETS,
   ...OCA_DEMO_EXPECTED_OFFSETS,
 }
 

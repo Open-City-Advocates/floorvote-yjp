@@ -1,5 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { apiFetch } from '../lib/api'
+import { demoBootstrap } from '../lib/demoBootstrap'
+import { setDemoOffsetDays } from '../lib/time'
 
 // demoMode — this tenant is a demo at all. Used to hide things that make no
 // sense to a demo visitor (the Feedback button).
@@ -34,11 +36,20 @@ type DemoState = {
 const DemoContext = createContext<DemoState>({ demoMode: false, demoLocked: false, settled: false })
 
 export function DemoProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<DemoState>({ demoMode: false, demoLocked: false, settled: false })
+  const [state, setState] = useState<DemoState>(() => ({
+    // A page that carries the dated-demo facts is a demo, which is all the marker needs; the
+    // rest (locked, reset epoch, settled) waits for /config, exactly as before.
+    demoMode: demoBootstrap() !== null, demoLocked: false, settled: false,
+  }))
 
   useEffect(() => {
-    apiFetch<{ demoMode: boolean; demoLocked: boolean; demoResetAt?: string }>('/config')
-      .then((r) => setState({ demoMode: r.demoMode ?? false, demoLocked: r.demoLocked ?? false, demoResetAt: r.demoResetAt, settled: true }))
+    apiFetch<{ demoMode: boolean; demoLocked: boolean; demoResetAt?: string; demoOffsetDays?: number }>('/config')
+      .then((r) => {
+        // ConfigProvider sets this from its own /config fetch, which can answer after this one. A dated
+        // demo's seen marker is stamped from the demo's now the moment `settled` flips, so set it first.
+        setDemoOffsetDays(r.demoOffsetDays)
+        setState({ demoMode: r.demoMode ?? false, demoLocked: r.demoLocked ?? false, demoResetAt: r.demoResetAt, settled: true })
+      })
       // Settle on failure too. A tenant whose /config is down is not a demo as
       // far as anything downstream can tell, and leaving `settled` false forever
       // would silently disable mark-read on every real tenant that hiccups.

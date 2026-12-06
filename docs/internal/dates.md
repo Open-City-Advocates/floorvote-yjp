@@ -70,10 +70,15 @@ The space format is UTC, but **`new Date("2026-06-06 14:00:00")` parses it as *l
   }
   ```
 
+- `relativeTime` shows minutes, hours, "Yesterday", and days through six days, then a short date ("Oct 14", with the year when it is not the current one) in the viewer's local time zone. Every relative time in the web app, the notifications panel and the admin pages included, goes through it; do not write another formatter.
 - `relativeTime`/`absoluteTime` (`web/src/lib/time.ts`) and the feed day-group sort
   (`shared/feedUtils.ts`) route through it.
 - **Day bucketing / "Today"–"Yesterday" labels must use the *local* calendar day, not a UTC `.slice(0, 10)`.** Slicing the UTC string buckets a 7pm-EDT event into the next UTC day, so it shows as "Yesterday" to evening users west of UTC while `relativeTime` still says "54m ago". Use `epochToLocalDay(ms)` / `dbTsToLocalDay(ts)` from `shared/time.ts` (the feed day-group key and `formatDayLabel` do). This applies only to **viewer-facing** day labels — backend UTC-day aggregation (central analytics) and floating wall-clock dates (hearings, see §2) are deliberately *not* localized.
 - Any new display/comparison helper (relative-time labels, sorting, "is this newer than X") must route through this normalization.
+
+## The demo clock
+
+A demo whose seed declares a date (the Demo date, `docs/content/self-hosting/demo.md`) reads and stamps time against it. This is display and stamping only: the server and database clocks are not moved. `api/src/lib/demoClock.ts` is the one place that answers "what is now" on the server, as the demo's now on a dated demo and the real clock everywhere else. A route a demo visitor may write through (`DEMO_WRITE_ALLOWLIST`) stamps with `demoNowDb(env)`, or spreads `demoCreatedAt(env)` into an insert that otherwise relies on the column default, so a non-demo instance's rows are written exactly as before. In the web app, `displayNow()` in `web/src/lib/time.ts` is the one place that answers "what is now for display"; it is the real clock minus the offset `GET /config` reports, and zero everywhere else. For a calendar day rather than an instant, the server asks `demoToday(env, offsetDays)` (the demo date plus the offset on a dated demo, else the UTC day of the real clock, which the date windows have always used), and the web asks `todayIso()` in `web/src/lib/calendarGrid.ts` (the demo date `GET /config` reports, else the viewer's local day). A window that decides what is upcoming or past moves both of its ends this way. Do not use any of them for sessions, auth, rate limits, caches, or the reset schedule.
 
 ## Why this matters
 

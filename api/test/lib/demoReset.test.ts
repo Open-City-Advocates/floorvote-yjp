@@ -203,9 +203,9 @@ describe('runDemoReset with the default seed', () => {
     await clearDb()
   })
 
-  it('is the only registered seed', () => {
+  it('registers the current demo seed and the dated one beside it', () => {
     expect(seed.slug).toBe('lake-michigan')
-    expect(Object.keys(DEMO_SEEDS)).toEqual(['lake-michigan', ...Object.keys(OCA_DEMO_SEEDS)]) // OCA fork hook: the fork's own seeds follow upstream's
+    expect(Object.keys(DEMO_SEEDS)).toEqual(['lake-michigan', 'lake-michigan-2026-03', ...Object.keys(OCA_DEMO_SEEDS)]) // OCA fork hook: the fork's own seeds follow upstream's
   })
 
   it('defaults to lake-michigan when DEMO_SEED is unset', () => {
@@ -251,6 +251,15 @@ describe('runDemoReset with the default seed', () => {
       `SELECT value FROM association_config WHERE key = 'association_name'`
     ).first<{ value: string }>()
     expect(JSON.parse(row!.value)).toContain('Demo — ')
+  })
+
+  it('writes a dated seed\'s organization name bare: its marker says Demo on every page', async () => {
+    const dated = DEMO_SEEDS['lake-michigan-2026-03']
+    await runDemoReset(env.DB, dated)
+    const row = await env.DB.prepare(
+      `SELECT value FROM association_config WHERE key = 'association_name'`
+    ).first<{ value: string }>()
+    expect(JSON.parse(row!.value)).toBe(dated.associationName)
   })
 
   it('writes the seed banner copy into config', async () => {
