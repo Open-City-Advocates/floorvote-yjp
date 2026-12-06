@@ -915,6 +915,33 @@ describe('when the API fails', () => {
     await unchanged(before)
   })
 
+  it('asks again after one 503 from the list, and syncs as if it had answered', async () => {
+    linkBills()
+    let first = true
+    feed.override.list = () => { if (!first) return null; first = false; return new Response('Service Unavailable', { status: 503 }) }
+    const reports = await syncCalendar()
+    expect(first).toBe(false)
+    expect(reports[0]).toMatchObject({ failed: 0 })
+  })
+
+  it('fails the pass after three 503s from the list, as it did with one', async () => {
+    feed.override.list = () => new Response('Service Unavailable', { status: 503 })
+    const reports = await syncCalendar()
+    expect(reports[0]).toMatchObject({ months: 0, failed: 5 })
+  })
+
+  it('does not ask again after a 429, whose Retry-After may be an hour', async () => {
+    let asked = 0
+    feed.override.list = () => { asked++; return new Response('Too Many Requests', { status: 429, headers: { 'retry-after': '3600' } }) }
+    await syncCalendar()
+    // One read of the list, and a pass that starts it once for every month it serves: the same count as with no retry.
+    const withOne = asked
+    asked = 0
+    feed.override.list = () => { asked++; return new Response('Internal Server Error', { status: 500 }) }
+    await syncCalendar()
+    expect(withOne).toBe(asked)
+  })
+
   it.each(failures.slice(0, 7))('leaves the calendar as it was when a meeting\'s answer %s', async (_what, answer) => {
     const before = await established()
     feed.edit(UPCOMING, m => { m.meetingStatus = 'Canceled' })
@@ -1717,8 +1744,8 @@ describe('pruning an earlier Congress\'s cached meetings', () => {
     await filled119()
     add120()
     at('2027-03-01')
-    // The list itself failing is a failed pass, which shows nothing new and changes nothing it keeps.
-    fetchMock.mockImplementationOnce(async () => new Response('down', { status: 503 }))
+    // The list itself failing is a failed pass, which shows nothing new and changes nothing it keeps. (A 500: a 503 is tried again.)
+    fetchMock.mockImplementationOnce(async () => new Response('down', { status: 500 }))
     clearMeetingCaches()
     await runBodyEventSync(govinfo, makeRun().env as any, db())
     expect((await rowsOf(119)).length).toBeGreaterThan(0)
@@ -2229,6 +2256,21 @@ describe('before GovInfo owns US (#913)', () => {
     await seam.ingest(HB43)
     const rows = await db().select().from(schema.billCalendar).where(eq(schema.billCalendar.billId, HB43)).all()
     // The October 23 hearing keeps the identity instances have, now as the meeting that day, on the first ingest.
+    expect(rows.find(r => r.id === 'ls-oct23')).toMatchObject({ cancelledAt: null, identityKey: '1|hearing on h.r. 43', eventId: UPCOMING })
+    expect((await db().select().from(schema.bills).where(eq(schema.bills.billId, HB43)).get())?.carriedFrom).toBeNull()
+  })
+
+  it('carries a moved bill\'s LegiScan hearing over on a first ingest queued by a cutover confirmed without its sync', async () => {
+    await seedLegiscanUs()
+    await syncCalendar()
+    const run = makeRun()
+    const res = await seam.central('POST', '/admin/state-providers/US/cutover?confirm=true&sync=false', run, { provider: 'govinfo' })
+    expect(res.status, await res.clone().text()).toBe(200)
+    expect(((await res.json()) as any).sync).toMatchObject({ skipped: true })
+    const queued = seam.queuedIds(run)
+    expect(queued).toContain(HB43)
+    for (const m of await seam.ingest(queued)) expect(m.retry).not.toHaveBeenCalled()
+    const rows = await db().select().from(schema.billCalendar).where(eq(schema.billCalendar.billId, HB43)).all()
     expect(rows.find(r => r.id === 'ls-oct23')).toMatchObject({ cancelledAt: null, identityKey: '1|hearing on h.r. 43', eventId: UPCOMING })
     expect((await db().select().from(schema.bills).where(eq(schema.bills.billId, HB43)).get())?.carriedFrom).toBeNull()
   })

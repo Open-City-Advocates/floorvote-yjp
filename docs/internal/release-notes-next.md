@@ -61,7 +61,7 @@ Members can attach files to comments (#465): from a paperclip in the comment too
 
 ## Central's provider-neutral names
 
-Central runs LegiScan and every opt-in provider, so its entry file, migrations folder, and npm scripts drop the LegiScan name. Nothing breaks: the old names keep working as aliases for now, and a later release removes them.
+Central runs LegiScan and every opt-in provider, so its entry file, migrations folder, and npm scripts drop the LegiScan name. Nothing breaks: the old names keep working as aliases for now, and a later release removes them. **Update:** the aliases are removed in this release: see [Central's LegiScan-named aliases are removed](#centrals-legiscan-named-aliases-are-removed).
 
 | Old name | New name |
 |---|---|
@@ -115,13 +115,14 @@ Instances now store a central bill's handle as `bill:<n>`, not `legiscan:<n>`. T
 
 The line under a member's name is called "Title" everywhere now, on the Profile page, in the database, and in the API. It used to be "subtitle." The instance API no longer returns or accepts `subtitle` (or the `userSubtitle` and `authorSubtitle` aliases) anywhere it returned a member: sign-in, members, roles, bills, comments, the feed, notifications, and the export. It returns `title` only, and a `subtitle` sent in a profile update is ignored.
 
-- **Migrations `0105` and `0120` move the values.** `0105` adds `users.title` and copies every `subtitle` into it. `0120` copies any `subtitle` into a `title` that's still empty. A title already set wins. The `users.subtitle` column itself stays one more release, so the previous build keeps working while a deploy is under way, and a later release drops it.
-- **Fork code that reads or writes `users.subtitle` should move to `title` now.** Any query that names the column fails once the later release drops it.
+- **Migrations `0105` and `0120` move the values, and `0128` drops the column.** `0105` adds `users.title` and copies every `subtitle` into it. `0120` copies any `subtitle` into a `title` that's still empty. A title already set wins. `0128` drops `users.subtitle` and copies nothing, so a title a member cleared since `0120` stays cleared.
+- **Skipping `v2026.11.0` is safe.** A build older than `v2026.11.0` still reads `users.subtitle`, and `api/deploy.sh` applies migrations before the new Worker goes live, so an instance jumping from one of those fails its signed-in requests for the few seconds until the new Worker is live. `0105` and `0120` run first, so every title comes through.
+- **Fork code that reads or writes `users.subtitle` must move to `title` before this release.** Any query that names the column fails once `0128` has run.
 - **Clients that read `subtitle` from the API** need to read `title`. The web app already does.
 
 ## Congress from GovInfo (optional)
 
-Central can now sync Congress (`US`) from GovInfo's public Bill Status data, with roll calls from the House Clerk and the Senate, in place of LegiScan. Nothing changes until an operator claims or cuts over `US`. Bills and votes need no key. An optional Congress.gov API key, `CONGRESS_API_KEY`, adds committee meetings. The steps are on the new operator page, **Congress from GovInfo** (`docs/content/self-hosting/congress.md`).
+Central can now sync Congress (`US`) from GovInfo's public Bill Status data, with roll calls from the House Clerk and the Senate, in place of LegiScan. Nothing changes until an operator claims or cuts over `US`. Bills and votes need no key. An optional Congress.gov API key, `CONGRESS_API_KEY`, adds committee meetings. The steps are on the new operator page, **Using data directly from legislatures** (`docs/content/self-hosting/legislature-data.md`).
 
 - **Cut over before January 3, 2027,** if you track Congress through LegiScan now. After that date, a cutover matches only the 120th Congress's bills, and GovInfo's 120th session loses the plain slug.
 - **Every legislator with a Bioguide id keeps one row.** A cutover matches each LegiScan US legislator that has a Bioguide id on it, whether or not they sponsor a bill the plan reads, so none gets a second `people` row when GovInfo first names them. Members of earlier Congresses move to GovInfo too, and their names on LegiScan's frozen bills lose the LegiScan profile link, as every matched legislator's do. The dry run (`POST /api/admin/state-providers/US/cutover`, without `confirm`) is safe to run at any time.
@@ -198,3 +199,47 @@ Admins gate email and members choose. No email has both a team switch and a pers
 **Removed keys.** The `email-digest` and `week-ahead` entries leave `modules`, and `mention_emails_enabled` is deleted. The module `frequency` and `weeklyDay` settings are gone with them.
 
 **Rolling back.** An earlier build after this migration sends no digest and no week ahead email, because their module entries are gone, and it sends comment emails again. It ignores each person's How often and the Send email to members switch. Redeploy the new build to bring the digest and week ahead email back.
+
+## Central's LegiScan-named aliases are removed
+
+Central's neutral names arrived in the release that added them, with the LegiScan-named ones kept as aliases for one release. This release removes the aliases. **A `central/wrangler.toml` that still names the old paths fails to deploy.** Central's remote migrations, and so its deploy, check first: they stop before changing anything and name the lines to change. Switch it before you upgrade, or after the check stops you. Either works.
+
+The same check also stops central's deploy when `central/wrangler.toml` sets an `account_id` that wrangler isn't signed in to, as a tenant deploy (`api/deploy.sh`) already did. A config with no `account_id` skips it.
+
+Removed:
+
+| Removed | Use instead |
+|---|---|
+| `src/index-legiscan.ts` | `src/index.ts` |
+| `migrations-legiscan/` | `migrations/` |
+| `npm run deploy:legiscan` | `npm run deploy:central` |
+| `npm run postdeploy:legiscan` | `npm run postdeploy:central` |
+| `npm run migrate:legiscan:remote` | `npm run migrate:central:remote` |
+| `npm run migrate:legiscan:local` | `npm run migrate:central:local` |
+| `npm run smoke:legiscan` | `npm run smoke:central` |
+
+**Switch your `central/wrangler.toml`.** Under `[env.legiscan]`, set:
+
+```toml
+main = "src/index.ts"
+```
+
+and under `[[env.legiscan.d1_databases]]`:
+
+```toml
+migrations_dir = "migrations"
+```
+
+Then deploy with `npm run deploy:central` (`npm run deploy` still works). Both sets of names named the same files, and wrangler records an applied migration by its filename alone, so a database migrated under the old names has nothing new to apply under the new ones. So the switch is safe on your current release, where both names work, or on this one.
+
+- **What doesn't change.** The `legiscan` wrangler environment (`--env legiscan`), the deployed worker's name (`floorvote-central-legiscan`), and your D1 database, bucket, and queue names all stay as they are.
+- **A fork that sets `SMOKE_BASE_URL` inline on `smoke:legiscan`** should already have moved it to `smoke:central`; that script no longer exists.
+- **Files of your own in `central/migrations-legiscan/`** should already be in `central/migrations/` under the same filenames. The folder (a link to `migrations/`) is gone.
+
+## Short-notice hearing alerts
+
+The hourly cron now emails members when a hearing on a priority bill (or on a bill whose companion has a priority) is first recorded and starts before the end of the second business day after that, in the state's capitol time zone. Each member gets at most one email an hour, listing every such hearing. It goes to members with the Hearings and {team} events switch on (the week ahead switch, before it was renamed), and only while the admin's Email to members switch is on; demos never send it. Nothing to configure. The first run after the upgrade looks back one hour, so no backlog goes out.
+
+The same email also covers a hearing that is moved and one that is cancelled. A move alerts when the hearing's date or time changed and it started inside that window before or after the move (moved into the window, within it, or out of it), and reads "Moved: SB 12 hearing, now Wednesday 2 p.m." with the old time struck through. A change of place or description alone never alerts, and neither does a move entirely outside the window. A hearing cancelled with less than two business days' notice reads "Cancelled: SB 12 hearing, Wednesday 9 a.m." A member whose alert for a hearing hadn't gone out yet isn't sent its cancellation.
+
+A meeting posted on a legislature's own calendar (a body event) alerts the same way, new, moved, or cancelled, when its agenda names a bill the team's calendar shows. A meeting that shows only through an admin's committee event filter never alerts, a meeting that covers a bill's own hearing is listed once, and a priority bill added to a meeting already posted alerts on its own (naming only that bill). Body events write no feed event, so **migration `0129_body_event_changes`** adds a table the hourly body event sync writes one row per new, moved, or cancelled event, or bills joining its agenda, and deletes rows older than 30 days. A state's first events after it gains body events (an instance's first sync, a state added to coverage, the Congress cutover) write no rows, so nothing alerts as newly posted, and an event central stops sending is marked cancelled without a row, since only an event sent as cancelled is a real cancellation. It only adds a table, so a fork takes it as any other.

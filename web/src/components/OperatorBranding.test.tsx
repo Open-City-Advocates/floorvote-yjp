@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { OperatorBranding } from './OperatorBranding'
 import { ConfigContext, type AppConfig } from '../context/ConfigContext'
 import { SOURCE_URL, LICENSE_URL } from '../../../shared/brand'
-import type { ProviderCredit } from '../../../shared/dataAttribution'
+import { GOVINFO_ATTRIBUTION, type ProviderCredit } from '../../../shared/dataAttribution'
 import { setColorMode, watchSystemColorMode } from '../lib/colorMode'
 
 const full = { name: 'Example Org', url: 'https://example.org/elections', contactEmails: ['ops@example.org'] }
@@ -116,7 +116,7 @@ describe('OperatorBranding', () => {
   it('explains the data license in a tooltip on the CC BY link', async () => {
     renderBranding(<OperatorBranding operator={full} />)
     fireEvent.mouseEnter(screen.getByRole('link', { name: 'CC BY 4.0' }))
-    expect(await screen.findByText(/allows anyone to reuse it with credit/i)).toBeInTheDocument()
+    expect(await screen.findByText(/lets anyone reuse it with credit/i)).toBeInTheDocument()
   })
 
   // The hover bubble is aria-hidden in this archetype, so without a described-by
@@ -210,17 +210,39 @@ describe('OperatorBranding data credit by provider', () => {
     expect(screen.getByRole('link', { name: 'DC Council LIMS' })).toBeInTheDocument()
   })
 
+  it('credits Congress.gov, linked and short, beside LegiScan for an instance on GovInfo (#1100)', () => {
+    renderWithConfig([legiscan, { id: 'govinfo', ...GOVINFO_ATTRIBUTION }])
+    expect(screen.getByRole('link', { name: 'Congress.gov' })).toHaveAttribute('href', 'https://www.congress.gov')
+    expect(screen.getByRole('link', { name: 'LegiScan' })).toBeInTheDocument()
+    expect(screen.getByText(/Data:/).textContent).toMatch(/^Data: Congress\.gov, LegiScan \(CC BY 4\.0\)/)
+  })
+
   it('credits a provider the web app has never heard of from its declaration alone', () => {
     renderWithConfig([md])
     expect(screen.getByRole('link', { name: 'Maryland General Assembly' })).toHaveAttribute('href', 'https://mgaleg.maryland.gov')
     expect(screen.queryByRole('link', { name: 'LegiScan' })).toBeNull()
   })
 
-  it('puts every credit on one "Data:" line, the default provider first, comma-separated', () => {
-    renderWithConfig([legiscan, dc, md])
+  it('puts every credit on one "Data:" line, LegiScan first, then state providers by name, comma-separated', () => {
+    renderWithConfig([md, legiscan, dc])
     expect(screen.getAllByText(/Data:/)).toHaveLength(1)
     const line = screen.getByText(/Data:/)
     expect(line.textContent).toBe('Data: LegiScan (CC BY 4.0)From LegiScan, CC BY., DC Council LIMS, Maryland General Assembly')
+  })
+
+  it('never breaks a line inside a license\'s parentheses', () => {
+    renderWithConfig([{ id: 'govinfo', ...GOVINFO_ATTRIBUTION }, legiscan])
+    const unit = screen.getByRole('link', { name: 'CC BY 4.0' }).closest('[data-license-unit]') as HTMLElement
+    expect(unit).not.toBeNull()
+    expect(unit.style.whiteSpace).toBe('nowrap')
+    expect(unit.textContent).toBe('(CC BY 4.0)')
+  })
+
+  it('lets a line break between a provider\'s name and its license', () => {
+    renderWithConfig([legiscan])
+    const name = screen.getByRole('link', { name: 'LegiScan' })
+    expect(name.closest('[data-license-unit]')).toBeNull()
+    expect(name.nextSibling?.textContent).toBe(' ')
   })
 
   it('gives an unlicensed credit no hover and no screen-reader note, even if an older central sent one', async () => {

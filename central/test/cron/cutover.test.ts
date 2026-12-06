@@ -391,6 +391,103 @@ describe('a cutover\'s dry run', () => {
   })
 })
 
+describe('a cutover\'s dry run: keyword matches it would gain', () => {
+  const dry = async () => (await (await cutover(makeEnv())).json() as any).bills
+  const addKeyword = (tenantId: string, keyword: string) =>
+    env.DB.prepare(`INSERT INTO keyword_registry (tenant_id, keyword) VALUES (?, ?)`).bind(tenantId, keyword).run()
+
+  it('lists an untracked bill whose new title matches an instance\'s keywords, and keeps a tracked bill that still matches out of both lists', async () => {
+    // LegiScan's title for B26-0001 is "Something else"; LIMS's is a rent stabilization act.
+    await addKeyword('oca', 'rent stabilized')
+    const bills = await dry()
+    expect(bills.gainedMatch).toEqual([{ billId: toHandle(B0001), number: 'B26-0001', tenantId: 'oca' }])
+    // B26-0400 is tracked through "neglect", which LIMS's title still has.
+    expect(bills.losingMatch).toEqual([])
+    expect(JSON.stringify(bills.gainedMatch)).not.toContain(toHandle(B0400))
+  })
+
+  it('reports nothing gained when no keyword matches the new titles', async () => {
+    const bills = await dry()
+    expect(bills.gainedMatch).toEqual([])
+  })
+
+  it('counts both the gained and the lost matches', async () => {
+    await addKeyword('oca', 'rent stabilized')
+    await addKeyword('oca', 'legiscan-only-term')
+    await env.DB.prepare(`UPDATE bills SET title = 'Legiscan-only-term act' WHERE bill_id = ?`).bind(B0400).run()
+    await env.DB.prepare(`DELETE FROM keyword_registry WHERE tenant_id = 'oca' AND keyword = 'neglect'`).run()
+    await env.DB.prepare(`UPDATE bill_tenants SET match_type = 'keyword' WHERE bill_id = ?`).bind(B0400).run()
+    const bills = await dry()
+    expect(bills.losingMatch).toEqual([{ billId: toHandle(B0400), number: 'B26-0400', tenantId: 'oca' }])
+    expect(bills.gainedMatch).toEqual([{ billId: toHandle(B0001), number: 'B26-0001', tenantId: 'oca' }])
+    expect(bills.matchCounts).toEqual({ gained: 1, lost: 1 })
+  })
+
+  it('counts zero for both when nothing changes', async () => {
+    expect((await dry()).matchCounts).toEqual({ gained: 0, lost: 0 })
+  })
+
+  it('lists a bill once per instance that would newly track it', async () => {
+    await env.DB.prepare(`INSERT INTO tenants (tenant_id, name, state_coverage, active) VALUES ('wide', 'Wide', '["*"]', 1), ('other', 'Other', '["MD"]', 1), ('idle', 'Idle', '["DC"]', 0)`).run()
+    for (const t of ['wide', 'other', 'idle']) await addKeyword(t, 'rent stabilized')
+    await addKeyword('oca', 'rent stabilized')
+    const bills = await dry()
+    expect(bills.gainedMatch.map((g: any) => [g.number, g.tenantId]).sort())
+      .toEqual([['B26-0001', 'oca'], ['B26-0001', 'wide']])
+    expect(bills.matchCounts.gained).toBe(2)
+  })
+
+  it('lists a tracked bill under an instance that doesn\'t yet track it', async () => {
+    await env.DB.prepare(`INSERT INTO tenants (tenant_id, name, state_coverage, active) VALUES ('wide', 'Wide', '["DC"]', 1)`).run()
+    await addKeyword('wide', 'neglect')
+    const bills = await dry()
+    expect(bills.gainedMatch).toEqual([{ billId: toHandle(B0400), number: 'B26-0400', tenantId: 'wide' }])
+  })
+
+  it('leaves out a bill an instance tracks by hand, and one it already tracks by keyword', async () => {
+    await addKeyword('oca', 'rent stabilized')
+    await env.DB.prepare(`UPDATE bill_tenants SET match_type = 'manual' WHERE bill_id = ?`).bind(B0001).run()
+    expect((await dry()).gainedMatch).toEqual([])
+    await env.DB.prepare(`UPDATE bill_tenants SET match_type = 'keyword' WHERE bill_id = ?`).bind(B0001).run()
+    expect((await dry()).gainedMatch).toEqual([])
+  })
+
+  it('lists a bill the instance holds no link for', async () => {
+    await addKeyword('oca', 'rent stabilized')
+    await env.DB.prepare(`DELETE FROM bill_tenants WHERE bill_id = ?`).bind(B0001).run()
+    expect((await dry()).gainedMatch).toEqual([{ billId: toHandle(B0001), number: 'B26-0001', tenantId: 'oca' }])
+  })
+
+  it('matches a wildcard keyword and respects word boundaries, as the sync does', async () => {
+    await addKeyword('oca', 'rent')
+    expect((await dry()).gainedMatch).toEqual([{ billId: toHandle(B0001), number: 'B26-0001', tenantId: 'oca' }])
+    await env.DB.prepare(`DELETE FROM keyword_registry WHERE tenant_id = 'oca' AND keyword = 'rent'`).run()
+    await addKeyword('oca', 'stabil')
+    expect((await dry()).gainedMatch).toEqual([])
+    await env.DB.prepare(`DELETE FROM keyword_registry WHERE tenant_id = 'oca'`).run()
+    await addKeyword('oca', '*')
+    expect((await dry()).gainedMatch).toEqual([{ billId: toHandle(B0001), number: 'B26-0001', tenantId: 'oca' }])
+  })
+
+  it('predicts what the first sync links', async () => {
+    await addKeyword('oca', 'rent stabilized')
+    const predicted = (await dry()).gainedMatch
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    const gained = (await env.DB.prepare(`SELECT bill_id, tenant_id FROM bill_tenants WHERE match_type = 'keyword' AND bill_id IN (?, ?)`).bind(B0400, B0001).all()).results
+    expect(gained.map((r: any) => [r.bill_id, r.tenant_id]).sort()).toEqual([[B0001, 'oca'], [B0400, 'oca']])
+    expect(predicted.map((g: any) => g.billId)).toEqual([toHandle(B0001)])
+  })
+
+  it('writes nothing', async () => {
+    await addKeyword('oca', 'rent stabilized')
+    const before = await snapshotTables()
+    await dry()
+    expect(await snapshotTables()).toEqual(before)
+  })
+})
+
+
 describe('a cutover', () => {
   async function cutOver() {
     const run = makeEnv()
@@ -429,11 +526,11 @@ describe('a cutover', () => {
     const stub = sentToTenant(run).find((m: any) => m.billId === toLegacyHandle(B0001))
     expect(stub).toMatchObject({ stubOnly: true })
 
-    // Between the cutover and the first ingest, LegiScan's documents and votes are gone.
+    // Between the cutover and the first ingest, LegiScan's documents and votes stay on show (#1089).
     const interim = await getJson(`/bills/${toLegacyHandle(B0400)}`)
-    expect(interim.texts).toEqual([])
-    expect(interim.supplements).toEqual([])
-    expect(interim.votes).toEqual([])
+    expect(interim.texts.map((t: any) => t.docId)).toEqual(['5001'])
+    expect(interim.supplements).toHaveLength(1)
+    expect(interim.votes).toHaveLength(1)
 
     await drain(run.limsQueue, run)
     const bill = await getJson(`/bills/${toLegacyHandle(B0400)}`)
@@ -612,7 +709,7 @@ describe('a cutover beside other work', () => {
     // It wrote nothing: not the bill row, its documents, its change log, or instances.
     expect(await row('SELECT provider, carried_from, change_hash FROM bills WHERE bill_id = ?', B0400))
       .toEqual({ provider: 'lims', carried_from: 'legiscan', change_hash: 'ls-v1' })
-    expect(await row('SELECT COUNT(*) AS n FROM bill_texts WHERE bill_id = ?', B0400)).toEqual({ n: 0 })
+    expect(await row('SELECT doc_id FROM bill_texts WHERE bill_id = ?', B0400)).toEqual({ doc_id: 5001 })   // LegiScan's, kept until LIMS's first ingest
     expect(await row('SELECT COUNT(*) AS n FROM bill_change_log WHERE bill_id = ?', B0400)).toEqual({ n: 0 })
     expect(sentToTenant(stale)).toEqual([])
 
@@ -811,8 +908,9 @@ describe('a moved bill no instance tracks', () => {
     expect(order.findIndex(b => b.billId === B0400)).toBeLessThan(order.findIndex(b => b.billId === B0001))
     expect(run.ingestor.sendBatch).not.toHaveBeenCalled()
     const before = await getJson(`/bills/${toLegacyHandle(B0001)}`)
-    expect(before.texts).toEqual([])
-    expect(before.votes).toEqual([])
+    // LegiScan's documents and votes stay until LIMS's first ingest replaces them (#1089).
+    expect(before.texts.map((t: any) => t.docId)).toEqual(['5003'])
+    expect(before.votes.map((v: any) => v.id)).toEqual(['8003'])
 
     await drain(run.limsQueue, run)
     const bill = await getJson(`/bills/${toLegacyHandle(B0001)}`)
@@ -1016,7 +1114,7 @@ describe('undoing a cutover', () => {
     expect((await getJson('/admin/state-providers')).states).toEqual([
       expect.objectContaining({ state: 'DC', provider: 'legiscan', previousProvider: 'lims' }),
     ])
-    // Back in LegiScan's session, under the same handle, with LIMS's documents cleared.
+    // Back in LegiScan's session, under the same handle, with the documents LIMS wrote cleared.
     const back = await getJson(`/bills/${toLegacyHandle(B0400)}`)
     expect(back).toMatchObject({ billId: toLegacyHandle(B0400), sessionId: String(LS_SESSION), sessionSlug: 'cp26' })
     expect(back.texts).toEqual([])
@@ -1057,5 +1155,109 @@ describe('seeding a session for an instance', () => {
     expect(await res.json()).toMatchObject({ owner: 'lims' })
     const ok = await central('POST', `/tenants/seed-session/oca?sessionId=${limsSessionId(26)}&skipQueue=true`, run)
     expect(ok.status).toBe(200)
+  })
+})
+
+// #1089: a confirm deletes no moved bill's documents or votes. A bill's first
+// ingest from the new provider clears the old provider's and writes its own.
+describe('the documents and votes of a bill a cutover moves', () => {
+  const docs = async (billId: number) => ({
+    texts: (await env.DB.prepare('SELECT doc_id AS id FROM bill_texts WHERE bill_id = ? ORDER BY doc_id').bind(billId).all<any>()).results.map(r => r.id),
+    supplements: (await env.DB.prepare('SELECT supplement_id AS id FROM bill_supplements WHERE bill_id = ?').bind(billId).all<any>()).results.map(r => r.id),
+    amendments: (await env.DB.prepare('SELECT amendment_id AS id FROM bill_amendments WHERE bill_id = ?').bind(billId).all<any>()).results.map(r => r.id),
+    rollCalls: (await env.DB.prepare('SELECT roll_call_id AS id FROM roll_calls WHERE bill_id = ?').bind(billId).all<any>()).results.map(r => r.id),
+    votes: (await env.DB.prepare('SELECT roll_call_id AS id FROM roll_call_votes WHERE roll_call_id IN (SELECT roll_call_id FROM roll_calls WHERE bill_id = ?)').bind(billId).all<any>()).results.map(r => r.id),
+  })
+
+  it('stay on a tracked bill at the confirm, and LIMS\'s first ingest of it replaces them with none left over', async () => {
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    expect(await docs(B0400)).toEqual({ texts: [5001], supplements: [6001], amendments: [7001], rollCalls: [8001], votes: [8001] })
+
+    await drain(run.limsQueue, run)
+    const after = await docs(B0400)
+    expect(after.texts.length).toBeGreaterThan(0)
+    expect(after.texts).not.toContain(5001)
+    expect(after.supplements).not.toContain(6001)
+    expect(after.amendments).not.toContain(7001)
+    expect(after.rollCalls).not.toContain(8001)
+    expect(after.votes).not.toContain(8001)
+  })
+
+  it('stay on an untracked bill at the confirm too', async () => {
+    await env.DB.prepare(`INSERT INTO bill_texts (doc_id, bill_id, date, type, mime, state_link) VALUES (5003, ?, '2025-01-06', 'Introduced', 'application/pdf', 'https://lims.dccouncil.gov/downloads/LIMS/5003.pdf')`).bind(B0001).run()
+    await env.DB.prepare(`INSERT INTO roll_calls (roll_call_id, bill_id, date, description, yea, nay) VALUES (8003, ?, '2025-01-07', 'Final Reading', 13, 0)`).bind(B0001).run()
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    expect(await docs(B0001)).toMatchObject({ texts: [5003], rollCalls: [8003] })
+  })
+
+  it('stay on a moved bill through an undo that lands before its first LIMS ingest', async () => {
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    expect((await undo(run, '?confirm=true')).status).toBe(200)
+    expect(await docs(B0400)).toEqual({ texts: [5001], supplements: [6001], amendments: [7001], rollCalls: [8001], votes: [8001] })
+  })
+
+  it('go from a bill LIMS ingested when an undo moves it back, as before', async () => {
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    await drain(run.limsQueue, run)
+    expect((await undo(run, '?confirm=true')).status).toBe(200)
+    expect(await docs(B0400)).toEqual({ texts: [], supplements: [], amendments: [], rollCalls: [], votes: [] })
+  })
+})
+
+// #1089: the senders that queue a `skipFetch` message to deliver a bill to an instance (seed-session, fetch-bills,
+// fetch-missing-texts) still deliver a moved bill whose first ingest hasn't run. The message becomes that ingest.
+describe('a skipFetch message for a moved bill that has not had its first ingest', () => {
+  beforeEach(async () => {
+    // Detail current at the bill's change hash, so the senders take the skipFetch path.
+    await env.DB.prepare('UPDATE bills SET detail_hash = change_hash WHERE bill_id = ?').bind(B0400).run()
+  })
+
+  async function deliveredByFirstIngest(run: Run, message: any) {
+    expect(message).toMatchObject({ billId: B0400, skipFetch: true })
+    const next = makeEnv()
+    const m = { body: message, ack: vi.fn(), retry: vi.fn() }
+    await processIngestorQueue({ messages: [m] } as any, next.env, drizzle(env.DB, { schema }))
+    expect(m.retry).not.toHaveBeenCalled()
+    // The instance got the bill, quietly, with LIMS's data and none of LegiScan's documents.
+    const sent = sentToTenant(next).filter((s: any) => s.billId === toLegacyHandle(B0400) && !s.stubOnly)
+    expect(sent).toHaveLength(1)
+    expect(sent[0].changes).toBeUndefined()
+    expect((await row('SELECT COUNT(*) AS n FROM bill_texts WHERE doc_id = 5001')).n).toBe(0)
+    expect((await row('SELECT COUNT(*) AS n FROM bill_texts WHERE bill_id = ?', B0400)).n).toBeGreaterThan(0)
+    return sent[0]
+  }
+
+  it('is delivered when seed-session queues it', async () => {
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    const fresh = makeEnv()
+    const res = await central('POST', `/tenants/seed-session/oca?sessionId=${limsSessionId(26)}`, fresh)
+    expect(res.status).toBe(200)
+    const message = queued(fresh.limsQueue).find(b => b.billId === B0400)
+    await deliveredByFirstIngest(fresh, message)
+  })
+
+  it('is delivered when fetch-bills queues it', async () => {
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    const fresh = makeEnv()
+    const res = await central('POST', '/tenants/fetch-bills/oca', fresh, { billIds: [B0400] })
+    expect(res.status).toBe(200)
+    await deliveredByFirstIngest(fresh, queued(fresh.limsQueue).find(b => b.billId === B0400))
+  })
+
+  it('is delivered when fetch-missing-texts queues it', async () => {
+    const run = makeEnv()
+    expect((await cutover(run, '?confirm=true')).status).toBe(200)
+    // The cutover's first pass cleared nothing now, so the tenant has no stored text: make that so for the sender.
+    await env.DB.prepare('UPDATE bill_texts SET r2_key = NULL WHERE bill_id = ?').bind(B0400).run()
+    const fresh = makeEnv()
+    const res = await central('POST', '/admin/fetch-missing-texts/oca', fresh)
+    expect(res.status).toBe(200)
+    await deliveredByFirstIngest(fresh, queued(fresh.limsQueue).find(b => b.billId === B0400))
   })
 })

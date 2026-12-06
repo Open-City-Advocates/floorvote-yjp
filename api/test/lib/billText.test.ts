@@ -68,6 +68,42 @@ describe('billHtmlToText', () => {
     expect(billHtmlToText(html)).toBe('first line\nsecond line')
   })
 
+  // Central's GovInfo renderer adds the printed bill's punctuation after a heading (#1124). It is the page's, not the
+  // bill's words: the model reads without it, so a quote made before it was added still matches the page.
+  it('leaves out the punctuation the GovInfo renderer adds after a heading, keeping the words apart', () => {
+    expect(billHtmlToText('<p class="fv-line"><span class="fv-enum">(a)</span> <span class="fv-header">In general</span><span class="fv-mark fv-mark-sep">.\u2014</span>Each county shall act.</p>'))
+      .toBe('(a) In general Each county shall act.')
+    expect(billHtmlToText('<p class="fv-line"><span class="fv-header">Short title</span><span class="fv-mark fv-mark-sep">.</span></p><p>This Act</p>'))
+      .toBe('Short title\nThis Act')
+  })
+
+  // The renderer also labels a section as the printed bill does ("SECTION 1.", "SEC. 2."), in a mark span of its own.
+  it('leaves out the label the GovInfo renderer puts before a section\'s number, keeping the number apart from the heading', () => {
+    expect(billHtmlToText('<p class="fv-line"><span class="fv-mark fv-mark-sec">SEC.</span> <span class="fv-enum">2.</span> <span class="fv-header">Definitions</span><span class="fv-mark fv-mark-sep">.</span></p><p>In this Act:</p>'))
+      .toBe('2. Definitions\nIn this Act:')
+    expect(billHtmlToText('<p class="fv-line"><span class="fv-mark fv-mark-sec">SECTION</span> <span class="fv-enum">1.</span></p>')).toBe('1.')
+    expect(billHtmlToText('<p class="fv-line"><span class="fv-mark fv-mark-sec-run">Sec.</span> <span class="fv-enum">101.</span></p><p>Such amounts.</p>')).toBe('101.\nSuch amounts.')
+  })
+
+  it('reads a section\'s number and heading as the XML has them, with or without the label', () => {
+    const body = '<span class="fv-enum">2.</span> <span class="fv-header">Definitions</span>'
+    expect(billHtmlToText(`<p><span class="fv-mark fv-mark-sec">SEC.</span> ${body}</p>`)).toBe(billHtmlToText(`<p>${body}</p>`))
+  })
+
+  it('keeps a bill\'s own words in a label-classed span that is not the renderer\'s label', () => {
+    expect(billHtmlToText('<p><span class="fv-mark fv-mark-sec">a bill\'s own words</span></p>')).toBe('a bill\'s own words')
+    expect(billHtmlToText('<p><span class="fv-mark fv-mark-sec">SEC. 9</span></p>')).toBe('SEC. 9')
+  })
+
+  it('keeps the quotation marks the GovInfo renderer adds, which the model reads', () => {
+    expect(billHtmlToText('<p>the <span class="fv-quote"><span class="fv-mark">\u201c</span>Act<span class="fv-mark">\u201d</span></span>.</p>'))
+      .toBe('the \u201c Act \u201d .')
+  })
+
+  it('leaves a bill\'s own words in a span of that class only when it is the renderer\'s short mark', () => {
+    expect(billHtmlToText('<p><span class="fv-mark fv-mark-sep">whole sentence of a bill</span></p>')).toBe('whole sentence of a bill')
+  })
+
   it('drops HTML comments', () => {
     expect(billHtmlToText(`<p>kept</p><!-- dropped --><p>also kept</p>`))
       .toBe('kept\nalso kept')
