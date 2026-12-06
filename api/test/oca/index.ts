@@ -35,4 +35,12 @@ export const OCA_DEMO_EXPECTED_OFFSETS: Record<string, Record<string, number>> =
     'dcyj-event-1': 4, 'dcyj-event-2': 6, 'dcyj-event-3': 18,
     'dcyj-event-past-1': -12, 'dcyj-event-past-2': -31,
   },
+  // The same calendar, now counted from the seed's declared date rather than the reset.
+  'dc-youth-justice-2026-10': {
+    'dcyj-hearing-1': 11, 'dcyj-hearing-2': 11,
+    'dcyj-hearing-past-1': -23, 'dcyj-hearing-past-2': -9,
+    'dcyj-council-1': 20, 'dcyj-council-2': 25, 'dcyj-council-3': 27, 'dcyj-council-past-1': -10,
+    'dcyj-event-1': 4, 'dcyj-event-2': 6, 'dcyj-event-3': 18,
+    'dcyj-event-past-1': -12, 'dcyj-event-past-2': -31,
+  },
 }
