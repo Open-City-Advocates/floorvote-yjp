@@ -12,7 +12,10 @@ export const legiscan: Provider<'LEGISCAN_API_KEY'> = {
   displayName: 'LegiScan',
   // Shared with the tenant API, which shows it until central has answered.
   attribution: LEGISCAN_ATTRIBUTION,
-  coverage: { maintainers: ['wtadler'] },
+  coverage: {
+    maintainers: ['wtadler'],
+    keys: [{ name: 'LEGISCAN_API_KEY', signUp: 'https://legiscan.com/legiscan' }],
+  },
   envKeys: ['LEGISCAN_API_KEY'],
 
   listSessions: (state, ctx) =>
@@ -45,6 +48,11 @@ export const legiscan: Provider<'LEGISCAN_API_KEY'> = {
   // getBill's calendar entries carry no event id, and every subscriber's
   // calendar UIDs are built from the identity they've always had.
   legacyCalendarIdentity: true,
+
+  // Of LegiScan's progress events, 1 to 6 are the statuses a bill carries
+  // (Introduced, Engrossed, Enrolled, Passed, Vetoed, Failed). 7 to 12 appear
+  // in the progress array only (docs/internal/legiscan-api.md).
+  statusProgress: [1, 2, 3, 4, 5, 6],
 
   personUrl: ({ state, name, peopleId }) =>
     `https://legiscan.com/${state}/people/${name.replace(/ /g, '-')}/id/${peopleId}`,

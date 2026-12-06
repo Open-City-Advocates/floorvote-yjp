@@ -8,6 +8,7 @@ import { groupByHand } from '../lib/groupByHand'
 import { useAuth } from '../hooks/useAuth'
 import { MarkdownSummary } from '../components/MarkdownSummary'
 import { BillBadge } from '../components/BillBadge'
+import { CompanionBadge, companionSentence } from '../components/CompanionBadge'
 import { DraftChip } from '../components/DraftChip'
 import { PositionBadge } from '../components/PositionBadge'
 import { PriorityBadge } from '../components/PriorityBadge'
@@ -18,7 +19,6 @@ import { isUntriagedNewMatch } from '../lib/newMatch'
 import { CompactPositionSelect } from '../components/CompactPositionSelect'
 import { StatusChip } from '../components/StatusChip'
 import { decodeStatus } from '../lib/legislativeStatus'
-import { billTypeExplainer, statusExplainer as explainStatus, useStateLabels } from '../lib/statusExplainers'
 import { getNoAnalysisMessage } from '../lib/billDetailCopy'
 import { REGENERATE_PRESERVES_DESCRIPTION } from '../lib/billDetailCopy'
 import { OverflowMenu, type OverflowMenuRow } from '../components/ui/OverflowMenu'
@@ -27,9 +27,9 @@ import { groupSharedThings } from '../lib/groupShares'
 import { RelevanceChip } from '../components/RelevanceChip'
 import { SessionChip } from '../components/SessionChip'
 import { SentimentBars } from '../components/SentimentBars'
-import { LegislativeHistory, syntheticLatestAction } from '../components/LegislativeHistory'
+import { LegislativeHistory, syntheticLatestAction, groupActionRowCount } from '../components/LegislativeHistory'
 import { CommitteeLine, type CommitteeRef, type ReferralRef } from '../components/CommitteeLine'
-import { TabularRow } from '../components/TabularRow'
+import { TabularRow, badgeColumnWidth } from '../components/TabularRow'
 import { BillTextPanel, type DocumentRequest, type PassageRequest } from '../components/BillTextPanel'
 import { linkableClaims, type ClaimSourcesDetail } from '../lib/claimLinks'
 import { OcaBillPanels } from '../oca'
@@ -42,6 +42,7 @@ import { pickerFieldTriggerStyle, PickerFieldCaret } from '../lib/pickerFieldSty
 import { usePolling } from '../hooks/usePolling'
 import { useSidebarRefresh } from '../context/SidebarRefreshContext'
 import { usePageTitle } from '../hooks/usePageTitle'
+import { useDelayedReset } from '../hooks/useDelayedReset'
 import { color, radius, fontSize, fontWeight, shadow } from '../styles/tokens'
 import { primaryButtonColors } from '../styles/primaryButton'
 import { TAG_CHIP, TAG_CHIP_HOVERED } from '../lib/tagChipStyle'
@@ -60,7 +61,7 @@ import { useDemo } from '../context/DemoContext'
 import { useNotifications } from '../context/NotificationsContext'
 import { markNotificationsRead } from '../lib/demoReadState'
 import { peekJustCreatedDraft, clearJustCreatedDraft } from '../lib/justCreatedDraft'
-import { relativeTime, absoluteTime } from '../lib/time'
+import { relativeTime, absoluteTime, displayNowIso } from '../lib/time'
 import { COMMENT_STYLE } from '../../../shared/commentStyle'
 import { billDisplayTitle } from '../../../shared/billTitle'
 import { httpUrl } from '../../../shared/httpUrl'
@@ -79,19 +80,22 @@ import { FoldToggle, useFold } from '../components/Fold'
 import { ProviderExtrasList, ExtraMetaItem, ExtraDetailList, ExtraFlagItem, placeExtras } from '../components/ProviderExtras'
 import type { BillExtras } from '../../../shared/providerExtras'
 import { RELATIONSHIP_KINDS, RELATIONSHIP_KIND_LABELS, isRelationshipKind, type RelationshipKind } from '../../../shared/relationshipKinds'
-import type { GroupBill, GroupBillLink, GroupBillTexts, GroupingEvent, GroupNote } from '../../../shared/companionGroups'
+import type { BillTagged, GroupAction, GroupActionSource, GroupBill, GroupBillLink, GroupBillTexts, GroupingEvent, GroupNote, GroupSupplements } from '../../../shared/companionGroups'
 import { PartyBadge } from '../components/PartyBadge'
 import type { FieldChangeEvent } from '../../../shared/teamFields'
 import { GroupWithDialog } from '../components/GroupWithDialog'
 import { splitConfirmText } from '../lib/splitConfirm'
 import { placeThreadLines } from '../lib/groupingLine'
 import { ThreadLineView } from '../components/ActivityLine'
+import { ThreadRule } from '../components/ThreadRule'
+import { threadItems } from '../lib/threadItems'
 import { useMultiState } from '../context/ConfigContext'
 import { AnalysisBox, AnalysisProgressChip, DIMMED_WHILE_RUNNING } from '../components/AnalysisBox'
 import { pollForAnalysis, analysisOutcomeMessage, regenerateOutcomeMessage, type AnalysisSnapshot } from '../lib/analysisPoll'
 import { MissingRequiredReason, requiredName, useRequiredSubmit } from '../components/RequiredField'
 import { useCommentsMute, CommentsMuteButton } from '../components/CommentsMuteToggle'
 import { billsListPath } from '../../../shared/billFilter'
+import { chamberLabel } from '../lib/chamberLabel'
 
 function SponsorLink({ name, url, party, bold }: { name: string; url: string | null; party: string | null; bold?: boolean }) {
   // Only an http(s) URL becomes a link, whatever central or the instance API sent.
@@ -439,6 +443,17 @@ type VoteSummaryEntry = { date: string; chamber: string; desc: string; yea: numb
 // `kind` is what the bill's provider makes of the legislature's label (`type`). A central that predates kinds sends none.
 type RelatedBill = { billId: number; billNumber: string; type: string; kind?: RelationshipKind; route: { id: string; billNumber: string; sessionSlug: string; state: string } | null }
 
+/**
+ * A panel's rows across a companion group (#1157): the page bill's own, then the companions', each with the number
+ * of its bill. `billNumber` is null on a page in no group, where a row has no badge. The page's rows come first,
+ * so a sort that keeps ties in order puts the page's bill first.
+ */
+function groupedRows<T>(own: T[] | undefined, pageBillNumber: string, group: GroupSupplements<unknown, unknown, unknown, unknown> | undefined, companions: BillTagged<T>[] | undefined): { row: T; billNumber: string | null; billId: string | null }[] {
+  // `billNumber` is null off a grouped page (no badge column); `billId` is null for the page's own rows (an empty badge cell).
+  const mine = (own ?? []).map(row => ({ row, billNumber: group ? pageBillNumber : null, billId: null as string | null }))
+  return [...mine, ...(companions ?? []).map(row => ({ row: row as T, billNumber: row.billNumber, billId: row.billId as string | null }))]
+}
+
 type BillDetailData = {
   id: string
   externalId: string | null
@@ -593,6 +608,12 @@ type BillDetailData = {
   companionSuggestion?: GroupBillLink | null
   /** Every group bill's text versions, newest first, one entry per bill that has any (#712). Absent from a server that predates it. */
   groupTexts?: GroupBillTexts[]
+  /** Every group bill's actions as one list, each tagged with its bill, newest first (#1156). Absent for a bill in no group and from a server that predates it. */
+  groupActions?: GroupAction[]
+  /** Each group bill's stored last action, for the Actions panel's summary-level notice (#1156). Sent with `groupActions`. */
+  groupActionSources?: GroupActionSource[]
+  /** The companions' amendments, hearings, documents, and roll calls, each tagged with its bill; the page bill's own stay in the fields above (#1157). Absent in no group and from a server that predates it. */
+  groupSupplements?: GroupSupplements<BillDetailData['amendments'][number], BillDetailData['calendar'][number], BillDetailData['supplements'][number], VoteSummaryEntry>
   priorityMeta: { setByName: string; updatedAt: string } | null
   position: { position: string; setByName: string; updatedAt: string } | null
   voteCounts: { support: number; oppose: number; neutral: number; total: number }
@@ -746,22 +767,6 @@ export function BillDetail() {
   // fields), placed among the comments by time, each change its own line.
   const thread = useMemo(() => placeThreadLines(comments, bill?.groupingEvents ?? [], bill?.fieldEvents ?? []), [comments, bill?.groupingEvents, bill?.fieldEvents])
   const hasActivity = thread.before.size > 0 || thread.after.length > 0
-  // The badge of a companion bill in this bill's group, saying on hover or focus what was done on it. One for a
-  // bill no longer in the group (split off since the page loaded) has no state or session here, so it links by id.
-  const companionBadge = (billId: string, billNumber: string, describeId: string, sentence: string) => {
-    const posted = (bill?.groupBills ?? []).find(g => g.billId === billId)
-    return (
-      <HoverTooltip text={sentence} placement="top" describe={{ id: describeId, interactive: true }}>
-        <BillBadge
-          mini
-          billNumber={billNumber}
-          state={posted?.state}
-          to={billUrl({ id: billId, state: posted?.state, sessionSlug: posted?.sessionSlug, billNumber })}
-          describedBy={describeId}
-        />
-      </HoverTooltip>
-    )
-  }
   const [openPickerFor, setOpenPickerFor] = useState<string | null>(null)
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null)
   const [config, setConfig] = useState<{ positionVocabulary: string[]; instanceDomains: Record<string, string>; orgNoun: string; attachments: AttachmentLimits | null } | null>(null)
@@ -769,14 +774,9 @@ export function BillDetail() {
   // How the thread's activity lines word the position, as the position card does, and mark a change made on a companion.
   const threadPositionLabel = orgPositionLabel(config?.orgNoun ?? DEFAULT_ORG_NOUN).toLowerCase()
   const renderChangeBill = (e: FieldChangeEvent) => bill && e.billId !== bill.id && e.billNumber
-    ? companionBadge(e.billId, e.billNumber, `change-on-${e.id}`, `This change was made on ${e.billNumber}, a companion bill in this group.`)
+    ? <CompanionBadge billId={e.billId} billNumber={e.billNumber} groupBills={bill.groupBills} sentence={companionSentence('change', e.billNumber)} />
     : null
   const multiState = useMultiState()
-  // What the bill's status means, from its state's provider vocabulary, shown
-  // on hover over the status chip.
-  // The state's explainers (GET /bills/labels): the status, bill type, and calendar entries' event types.
-  const stateLabels = useStateLabels(bill && !bill.isDraft ? bill.state : null)
-  const statusExplainer = explainStatus(stateLabels, bill ? decodeStatus(bill.status) : null)
   const [promoting, setPromoting] = useState(false)
   const [promoteError, setPromoteError] = useState<string | null>(null)
   const [pendingPromote, setPendingPromote] = useState(false)
@@ -878,6 +878,7 @@ export function BillDetail() {
   const discardInFlight = useRef(false)
   // The page's toast for overflow-menu actions: Copy link's feedback, and a failed split.
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null)
+  const later = useDelayedReset()
   // Grouping by hand, from the overflow menu (admins).
   const [groupWithOpen, setGroupWithOpen] = useState(false)
   const [suggestionBusy, setSuggestionBusy] = useState(false)
@@ -1130,7 +1131,7 @@ export function BillDetail() {
     setLoading(false)
     applyBillData(prefetchedBill)
     const today = todayIso()
-    if ((prefetchedBill.calendar ?? []).some(e => e.date >= today)) setShowHearings(true)
+    if ([...(prefetchedBill.calendar ?? []), ...(prefetchedBill.groupSupplements?.calendar ?? [])].some(e => e.date >= today)) setShowHearings(true)
     apiFetch<{ associationName: string; positionVocabulary: string[]; instanceDomains: Record<string, string>; orgNoun: string; attachments?: AttachmentLimits | null }>('/config')
       .then(cfg => setConfig({ positionVocabulary: cfg.positionVocabulary, instanceDomains: cfg.instanceDomains ?? {}, orgNoun: cfg.orgNoun, attachments: cfg.attachments ?? null }))
       .catch(() => {})
@@ -1631,10 +1632,23 @@ export function BillDetail() {
   // A claim's passage opens the bill text even where this bill has none of its own.
   const groupVersionCount = (bill.groupTexts ?? []).reduce((n, g) => n + g.texts.length, 0)
   const hasBillText = (bill.texts.length > 0 && !!bill.textR2Key) || groupVersionCount > 0 || shownPassage !== null || shownDocRequest !== null
-  const hasAmendments = (bill.amendments ?? []).filter(a => a.url || a.stateLink).length > 0
-  const hasActions = !!bill.lastAction
-  const hasHearings = (bill.calendar ?? []).length > 0
-  const hasDocuments = (bill.supplements ?? []).filter(s => s.stateLink || s.url).length > 0
+  // On a grouped page these panels read across the group (#1157): the page's rows, then each companion's.
+  const groupSupp = bill.groupSupplements
+  const amendmentRows = groupedRows(bill.amendments, bill.billNumber, groupSupp, groupSupp?.amendments).filter(r => r.row.url || r.row.stateLink)
+  const hearingRows = groupedRows(bill.calendar, bill.billNumber, groupSupp, groupSupp?.calendar)
+  const documentRows = groupedRows(bill.supplements, bill.billNumber, groupSupp, groupSupp?.supplements).filter(r => r.row.stateLink || r.row.url)
+  // One badge column width for every list of a grouped page (#1154), set by the longest bill number in any of
+  // them, so badges line up down each list and across Actions, Amendments, Hearings, and Documents. Left out
+  // for a bill in no group, whose rows have no badge column.
+  const badgeWidth = groupSupp || bill.groupActions
+    ? badgeColumnWidth([bill.billNumber, ...(bill.groupBills ?? []).map(g => g.billNumber), ...(bill.groupActionSources ?? []).map(s => s.billNumber),
+        ...[...amendmentRows, ...hearingRows, ...documentRows].flatMap(r => r.billNumber === null ? [] : [r.billNumber])], multiState)
+    : undefined
+  const hasAmendments = amendmentRows.length > 0
+  // The same condition that renders the Actions section below.
+  const hasActions = !!(bill.lastAction || (bill.groupActions?.length ?? 0) > 0 || (bill.groupSupplements?.votes.length ?? 0) > 0 || (bill.groupActionSources ?? []).some(s => s.lastAction && s.lastActionDate))
+  const hasHearings = hearingRows.length > 0
+  const hasDocuments = documentRows.length > 0
   // An untriaged new match is an amber state of the priority control. This page
   // keeps its own priority and dismissed state, so it can show the change at once.
   const isNewMatch = isUntriagedNewMatch({ ...bill, priority }) && !triageDismissed
@@ -1702,11 +1716,9 @@ export function BillDetail() {
               })()}
             />
           </div>
-          {bill.isDraft ? <DraftChip /> : (() => {
-            const chip = <StatusChip status={decodeStatus(bill.status)} describedBy={statusExplainer ? 'bill-status-explainer' : undefined} onClick={() => navigate(billsListPath({ status: [bill.status] }))} />
-            // The chip is already a focusable button, so HoverTooltip adds no tab stop; the chip points at its hidden copy.
-            return <HoverTooltip text={statusExplainer} describe={{ id: 'bill-status-explainer', interactive: true }}>{chip}</HoverTooltip>
-          })()}
+          {bill.isDraft ? <DraftChip /> : (
+            <StatusChip status={decodeStatus(bill.status)} onClick={() => navigate(billsListPath({ status: [bill.status] }))} />
+          )}
           {bill.session && (
             <SessionChip
               session={bill.session}
@@ -1732,7 +1744,7 @@ export function BillDetail() {
                         current={priority}
                         onChange={(p, result) => {
                           setPriority(p)
-                          setPriorityMeta(p ? { setByName: displayName(user!), updatedAt: new Date().toISOString() } : null)
+                          setPriorityMeta(p ? { setByName: displayName(user!), updatedAt: displayNowIso() } : null)
                           refreshSidebar()
                           if (result?.promoted) startAnalyzingPoll()
                         }}
@@ -1791,10 +1803,10 @@ export function BillDetail() {
                     try {
                       await navigator.clipboard.writeText(window.location.href)
                       setCopyFeedback('Link copied — only members of this FloorVote can open it.')
-                      setTimeout(() => setCopyFeedback(null), 3000)
+                      later('copyFeedback', () => setCopyFeedback(null), 3000)
                     } catch {
                       setCopyFeedback("Couldn't copy — copy the address bar instead.")
-                      setTimeout(() => setCopyFeedback(null), 4000)
+                      later('copyFeedback', () => setCopyFeedback(null), 4000)
                     }
                   },
                 },
@@ -1848,7 +1860,7 @@ export function BillDetail() {
                       await refetchBill()
                     } catch {
                       setCopyFeedback("Couldn't split the bill from its group. Try again.")
-                      setTimeout(() => setCopyFeedback(null), 4000)
+                      later('copyFeedback', () => setCopyFeedback(null), 4000)
                     } finally {
                       setSplitting(false)
                     }
@@ -1876,12 +1888,7 @@ export function BillDetail() {
             <span id="grouped-with-label">Grouped with</span>
             {headerCompanions.map(g => (
               <span key={g.billId} data-testid="grouped-with-member" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
-                <BillBadge
-                  mini
-                  billNumber={g.billNumber}
-                  state={g.state}
-                  to={billUrl({ id: g.billId, state: g.state, sessionSlug: g.sessionSlug, billNumber: g.billNumber })}
-                />
+                <CompanionBadge billId={g.billId} billNumber={g.billNumber} groupBills={bill.groupBills} sentence={companionSentence('member', g.billNumber)} inline />
                 <StatusChip mini capWidth status={decodeStatus(g.status)} />
               </span>
             ))}
@@ -2020,13 +2027,13 @@ export function BillDetail() {
         {/* Meta row 1: body · type · related bills · external link */}
         {(() => {
           const derivedBody = bill.body || (/^(HB?|AB?)\s/i.test(bill.billNumber) ? 'H' : /^SB?\s/i.test(bill.billNumber) ? 'S' : null)
-          const chamberLabel = derivedBody === 'A' ? 'Assembly' : derivedBody === 'H' ? 'House' : derivedBody === 'S' ? 'Senate' : derivedBody === 'C' ? 'Council' : derivedBody
+          const bodyName = chamberLabel(derivedBody ?? undefined)
           const typeNoun = bill.billType === 'R' ? 'resolution'
             : bill.billType === 'CR' ? 'concurrent resolution'
             : bill.billType === 'JR' ? 'joint resolution'
             : (!bill.billType || bill.billType === 'B') ? 'bill'
             : bill.billType
-          const bodyLabel = chamberLabel ? `${chamberLabel} ${typeNoun}` : null
+          const bodyLabel = bodyName ? `${bodyName} ${typeNoun}` : null
           const typeLabel = null
           // One line for each kind, identical companions first, whatever labels the legislature used.
           // The header's "Grouped with" line already names the identical bills in the group, so
@@ -2044,12 +2051,7 @@ export function BillDetail() {
 
           // Collect all display items, then render with · separators only between items
           const metaItems: React.ReactNode[] = []
-          const typeExplainer = billTypeExplainer(stateLabels, bill.billType)
-          const bodyLabelEl = !bodyLabel ? null : typeExplainer
-            ? <span key="body" style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center' }}>
-                <HoverTooltip text={typeExplainer} describe={{ id: 'bill-type-explainer' }}>{bodyLabel}</HoverTooltip>
-              </span>
-            : <span key="body" style={{ whiteSpace: 'nowrap' }}>{bodyLabel}</span>
+          const bodyLabelEl = !bodyLabel ? null : <span key="body" style={{ whiteSpace: 'nowrap' }}>{bodyLabel}</span>
           if (bodyLabelEl) metaItems.push(bodyLabelEl)
           // The provider's flags (an emergency bill, a constitutional amendment)
           // are plain meta text right after the body label, which keeps its own wording.
@@ -2106,7 +2108,7 @@ export function BillDetail() {
             <span key="external-links" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               {(bill.stateUrl || bill.stateLink) && (
                 <a href={bill.stateUrl ?? bill.stateLink!} target="_blank" rel="noreferrer" className="blue-link" style={{ fontSize: fontSize.sm }}>
-                  Legislature <ExternalLinkIcon size={12} />
+                  {bill.state === 'US' ? 'Congress' : 'Legislature'} <ExternalLinkIcon size={12} />
                 </a>
               )}
               {(bill.stateUrl || bill.stateLink) && bill.legiscanUrl && (
@@ -2717,7 +2719,7 @@ export function BillDetail() {
                             if (value === null) {
                               delete newValues[field.id]
                             } else {
-                              newValues[field.id] = { value, setBy: 'You', updatedAt: new Date().toISOString() }
+                              newValues[field.id] = { value, setBy: 'You', updatedAt: displayNowIso() }
                             }
                             return { ...prev, customFieldValues: newValues }
                           })
@@ -2731,7 +2733,11 @@ export function BillDetail() {
                           <button
                             type="button"
                             aria-label={`Edit ${field.name}`}
-                            onClick={() => setEditingPinnedFieldId(field.id)}
+                            onClick={e => {
+                              // A link in the value opens the link; it shouldn't also open the editor.
+                              if ((e.target as Element).closest('a')) return
+                              setEditingPinnedFieldId(field.id)
+                            }}
                             onMouseEnter={() => setHoveredPinnedFieldId(field.id)}
                             onMouseLeave={() => setHoveredPinnedFieldId(null)}
                             style={{
@@ -2798,7 +2804,7 @@ export function BillDetail() {
                             </span>
                             {/* A summary from another bill in the group names that bill (#712). Its chip is that bill's version, never the page bill's. */}
                             {borrowedFrom && (
-                              <BillBadge billNumber={borrowedFrom.billNumber} state={(bill.groupBills ?? []).find(g => g.billId === borrowedFrom.billId)?.state} mini />
+                              <CompanionBadge billId={borrowedFrom.billId} billNumber={borrowedFrom.billNumber} groupBills={bill.groupBills} sentence={companionSentence('summary', borrowedFrom.billNumber)} />
                             )}
                             {analysisText && (
                               <BillTextChip
@@ -2809,7 +2815,7 @@ export function BillDetail() {
                                   if (analysisTextIsOwn || analysisTextInGroupTexts) {
                                     // Selected in its own bill's row (#712).
                                     setRequestedDocId(analysisText.docId)
-                                    setTimeout(() => setRequestedDocId(null), 100)
+                                    later('requestedDocId', () => setRequestedDocId(null), 100)
                                   } else {
                                     setRequestBillId(bill.id)
                                     setDocRequest({
@@ -3015,8 +3021,8 @@ export function BillDetail() {
 
         {/* Amendments collapsible */}
         {hasAmendments && (() => {
-          const amendments = (bill.amendments ?? []).filter(a => a.url || a.stateLink)
-            .sort((a, b) => (effectiveItemDate(b) ?? '').localeCompare(effectiveItemDate(a) ?? ''))
+          const amendments = [...amendmentRows]
+            .sort((a, b) => (effectiveItemDate(b.row) ?? '').localeCompare(effectiveItemDate(a.row) ?? ''))
           return (
             <CollapsibleSection
               id="section-amendments"
@@ -3028,11 +3034,16 @@ export function BillDetail() {
               flashed={flashedSectionId === 'section-amendments'}
               openHint={<span style={{ fontSize: fontSize.xs, color: color.textMuted, fontWeight: fontWeight.normal, letterSpacing: 0, textTransform: 'none' as const }}>most recent first</span>}
             >
-              {amendments.map((a, i) => (
-                <div key={`a-${a.amendmentId}`} style={{ display: 'flex', gap: 12, fontSize: fontSize.sm, padding: '6px 0 6px 8px', borderTop: i > 0 ? `1px solid ${color.surfaceMuted}` : undefined, alignItems: 'flex-start' }}>
+              {amendments.map(({ row: a, billNumber, billId }, i) => (
+                <div key={`a-${billNumber ?? ''}-${a.amendmentId}`} data-testid="amendment-row" style={{ display: 'flex', gap: 12, fontSize: fontSize.sm, padding: '6px 0 6px 8px', borderTop: i > 0 ? `1px solid ${color.surfaceMuted}` : undefined, alignItems: 'flex-start' }}>
                   <div style={{ color: color.textMuted, whiteSpace: 'nowrap', minWidth: 80 }}>
                     <ItemDateText item={a} />
                   </div>
+                  {billNumber !== null && (
+                    <span data-testid="amendment-badge" style={{ flexShrink: 0, width: badgeWidth }}>
+                      {billId && <CompanionBadge billId={billId} billNumber={billNumber} groupBills={bill.groupBills} sentence={companionSentence('amendment', billNumber)} />}
+                    </span>
+                  )}
                   <span style={{ fontSize: fontSize.xs, fontWeight: fontWeight.bold, padding: '1px 5px', borderRadius: radius.sm, alignSelf: 'flex-start', whiteSpace: 'nowrap', flexShrink: 0, ...(a.adopted ? { color: color.textSuccessDark, background: color.bgSuccessChip } : { color: color.textSlate500, background: color.surfaceMuted }) }}>
                     AMENDMENT{a.adopted ? ' ✓' : ''}
                   </span>
@@ -3046,9 +3057,15 @@ export function BillDetail() {
         })()}
 
         {/* Actions collapsible */}
-        {bill.lastAction && (() => {
-          const actionCount = bill.history.length + (bill.voteSummary?.length ?? 0)
-            + (syntheticLatestAction(bill.history, bill.lastAction, bill.lastActionDate) ? 1 : 0)
+        {hasActions && (() => {
+          // On a grouped page the panel reads across the group (#1156): the group's actions, each tagged with its bill.
+          const group = bill.groupActions && bill.groupActionSources
+            ? { pageBillId: bill.id, actions: bill.groupActions, sources: bill.groupActionSources, votes: bill.groupSupplements?.votes }
+            : undefined
+          const actionCount = (group
+            ? groupActionRowCount(group)
+            : bill.history.length + (syntheticLatestAction(bill.history, bill.lastAction, bill.lastActionDate) ? 1 : 0))
+            + (bill.voteSummary?.length ?? 0) + (bill.groupSupplements?.votes.length ?? 0)
           return (
             <CollapsibleSection
               id="section-actions"
@@ -3063,31 +3080,31 @@ export function BillDetail() {
                 <span style={{ fontSize: fontSize.sm, color: color.textSecondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
                   <span style={{ color: color.textMuted, marginRight: 6 }}>Last action:</span>
                   {bill.lastActionDate && <>{bill.lastActionDate}<span style={{ color: color.borderStrong, margin: '0 5px', fontSize: fontSize.base }}>·</span></>}
-                  {/^\d{2}\/\d{2}\/\d{4} /.test(bill.lastAction) ? bill.lastAction.slice(11) : bill.lastAction}
+                  {bill.lastAction && (/^\d{2}\/\d{2}\/\d{4} /.test(bill.lastAction) ? bill.lastAction.slice(11) : bill.lastAction)}
                 </span>
               }
             >
-              <LegislativeHistory entries={bill.history} votes={bill.voteSummary ?? []} lastAction={bill.lastAction} lastActionDate={bill.lastActionDate} defaultOpen hideHeader />
+              <LegislativeHistory entries={bill.history} votes={bill.voteSummary ?? []} lastAction={bill.lastAction} lastActionDate={bill.lastActionDate} defaultOpen hideHeader group={group} badgeWidth={badgeWidth} groupBills={bill.groupBills} />
             </CollapsibleSection>
           )
         })()}
 
         {/* Hearings collapsible */}
-        {(bill.calendar ?? []).length > 0 && (() => {
+        {hearingRows.length > 0 && (() => {
           const today = todayIso()
-          const hasDeadlines = bill.calendar.some(e => e.kind === 'deadline')
+          const hasDeadlines = hearingRows.some(r => r.row.kind === 'deadline')
           return (
             <CollapsibleSection
               id="section-hearings"
               label={hasDeadlines ? 'Hearings and deadlines' : 'Hearings'}
-              count={bill.calendar.length}
+              count={hearingRows.length}
               open={showHearings}
               onToggle={() => setShowHearings(v => !v)}
               hasPrev={hasBillText || hasAmendments || hasActions}
               flashed={flashedSectionId === 'section-hearings'}
               openHint={<span style={{ fontSize: fontSize.xs, color: color.textMuted, fontWeight: fontWeight.normal, letterSpacing: 0, textTransform: 'none' as const }}>most recent first</span>}
             >
-              {[...bill.calendar].sort((a, b) => b.date.localeCompare(a.date)).map((entry, i) => {
+              {[...hearingRows].sort((a, b) => b.row.date.localeCompare(a.row.date)).map(({ row: entry, billNumber, billId }, i) => {
                 const isPast = entry.date < today
                 // All hearings share the navy identity — the same navy as the
                 // bill-number badge and the calendar/feed gavel — so a hearing
@@ -3100,7 +3117,9 @@ export function BillDetail() {
                   : { color: color.billBadgeNavy, background: color.bgInfo }
                 return (
                   <TabularRow
-                    key={entry.eventHash || `hearing-${i}`}
+                    key={`${billNumber ?? ''}-${entry.eventHash || `hearing-${i}`}`}
+                    badge={billNumber === null ? undefined : billId ? <CompanionBadge billId={billId} billNumber={billNumber} groupBills={bill.groupBills} sentence={companionSentence(entry.kind === 'deadline' ? 'deadline' : 'hearing', billNumber)} /> : null}
+                    badgeWidth={badgeWidth}
                     showTopBorder={i > 0}
                     opacity={isPast ? 0.5 : 1}
                     date={
@@ -3142,8 +3161,8 @@ export function BillDetail() {
               default: return { color: color.textSlate500, background: color.surfaceMuted }              // Misc
             }
           }
-          const supps = (bill.supplements ?? []).filter(s => s.stateLink || s.url)
-            .sort((a, b) => (effectiveItemDate(b) ?? '').localeCompare(effectiveItemDate(a) ?? ''))
+          const supps = [...documentRows]
+            .sort((a, b) => (effectiveItemDate(b.row) ?? '').localeCompare(effectiveItemDate(a.row) ?? ''))
           return (
             <CollapsibleSection
               id="section-documents"
@@ -3155,9 +3174,11 @@ export function BillDetail() {
               flashed={flashedSectionId === 'section-documents'}
               openHint={<span style={{ fontSize: fontSize.xs, color: color.textMuted, fontWeight: fontWeight.normal, letterSpacing: 0, textTransform: 'none' as const }}>most recent first</span>}
             >
-              {supps.map((s, i) => (
+              {supps.map(({ row: s, billNumber, billId }, i) => (
                 <TabularRow
-                  key={`s-${s.supplementId}`}
+                  key={`s-${billNumber ?? ''}-${s.supplementId}`}
+                  badge={billNumber === null ? undefined : billId ? <CompanionBadge billId={billId} billNumber={billNumber} groupBills={bill.groupBills} sentence={companionSentence('document', billNumber)} /> : null}
+                  badgeWidth={badgeWidth}
                   showTopBorder={i > 0}
                   date={<span style={{ whiteSpace: 'nowrap' }}><ItemDateText item={s} /></span>}
                   chip={
@@ -3176,11 +3197,11 @@ export function BillDetail() {
           )
         })()}
 
-        {/* Additional information: fields only the bill's provider publishes */}
+        {/* More details: fields only the bill's provider publishes */}
         {bill.extras && hasPanelExtras && (
           <CollapsibleSection
             id="section-extras"
-            label={`Additional information from ${bill.extras.providerName}`}
+            label="More details"
             count={placeExtras(bill.extras.fields).panel.length}
             open={showExtras}
             onToggle={() => setShowExtras(v => !v)}
@@ -3218,12 +3239,7 @@ export function BillDetail() {
                 {companions.map((g, i) => (
                   <Fragment key={g.billId}>
                     {i === 0 ? null : companions.length === 2 ? ' and ' : i === companions.length - 1 ? ', and ' : ', '}
-                    <BillBadge
-                      mini
-                      billNumber={g.billNumber}
-                      state={g.state}
-                      to={billUrl({ id: g.billId, state: g.state, sessionSlug: g.sessionSlug, billNumber: g.billNumber })}
-                    />
+                    <CompanionBadge billId={g.billId} billNumber={g.billNumber} groupBills={bill.groupBills} sentence={companionSentence('member', g.billNumber)} inline />
                   </Fragment>
                 ))}
                 .
@@ -3232,12 +3248,7 @@ export function BillDetail() {
             {suggestion && (
               <p data-testid="companion-suggestion-line" style={lineStyle(companions.length === 0, true)}>
                 Possibly the same as{' '}
-                <BillBadge
-                  mini
-                  billNumber={suggestion.billNumber}
-                  state={suggestion.state}
-                  to={billUrl({ id: suggestion.billId, state: suggestion.state, sessionSlug: suggestion.sessionSlug, billNumber: suggestion.billNumber })}
-                />
+                <CompanionBadge billId={suggestion.billId} billNumber={suggestion.billNumber} link={suggestion} sentence={companionSentence('suggestion', suggestion.billNumber)} inline />
                 .{' '}
                 <button
                   type="button"
@@ -3252,7 +3263,7 @@ export function BillDetail() {
                     } catch (err) {
                       // A refusal says why (two bills split apart, and how to undo the split).
                       setCopyFeedback(err instanceof ApiError && err.status === 409 ? err.message : "Couldn't group the bills. Try again.")
-                      setTimeout(() => setCopyFeedback(null), 6000)
+                      later('copyFeedback', () => setCopyFeedback(null), 6000)
                     } finally {
                       setSuggestionBusy(false)
                     }
@@ -3275,7 +3286,7 @@ export function BillDetail() {
                       void refetchBill()
                     } catch {
                       setCopyFeedback("Couldn't dismiss the suggestion. Try again.")
-                      setTimeout(() => setCopyFeedback(null), 4000)
+                      later('copyFeedback', () => setCopyFeedback(null), 4000)
                     } finally {
                       setSuggestionBusy(false)
                     }
@@ -3303,179 +3314,189 @@ export function BillDetail() {
               </div>
               {canMuteComments && <CommentsMuteButton muted={commentsMute.muted} pending={commentsMute.pending} onToggle={commentsMute.toggle} />}
             </div>
-            {comments.map((comment, idx) => (
-              <Fragment key={comment.id}>
-              {thread.before.get(comment.id)?.map(line => <ThreadLineView key={line.key} line={line} positionLabel={threadPositionLabel} renderBill={renderChangeBill} />)}
-              <div id={`comment-${comment.id}`} className={newCommentIds.has(comment.id) ? 'comment-new' : ''} style={{ paddingBottom: 14, marginBottom: 14, borderBottom: idx < comments.length - 1 ? `1px solid ${color.surfaceMuted}` : 'none', borderRadius: radius.md, boxShadow: flashedCommentId === comment.id ? `0 0 0 3px ${color.borderAmber}` : 'none', transition: 'box-shadow 0.6s ease' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                  {/* Comment header (name / title / date) — shared with the
-                      @-mention email's card row via COMMENT_STYLE; keep both in sync there. */}
-                  <span>
-                  <span
-                    style={{ fontSize: COMMENT_STYLE.nameSize, fontWeight: COMMENT_STYLE.nameWeight, color: COMMENT_STYLE.nameColor, position: 'relative', cursor: 'default' }}
-                    onMouseEnter={() => setHoveredCommentUser(comment.id)}
-                    onMouseLeave={() => setHoveredCommentUser(null)}
-                  >
-                    {comment.userName}
-                    {comment.userTitle && (
-                      <span style={{ fontSize: COMMENT_STYLE.titleSize, fontWeight: COMMENT_STYLE.titleWeight, color: COMMENT_STYLE.titleColor, marginLeft: 4 }}>{comment.userTitle}</span>
-                    )}
-                    {hoveredCommentUser === comment.id && (() => {
-                      const commenter = usersData.find(u => u.id === comment.userId)
-                      const userRoles = commenter?.roles ?? []
-                      if (userRoles.length === 0) return null
-                      return (
-                        <div style={{
-                          ...TOOLTIP_STYLE,
-                          position: 'absolute',
-                          left: 0,
-                          top: 'calc(100% + 4px)',
-                          transform: 'none',
-                          padding: '6px 12px',
-                        }}>
-                          <div style={{ ...SECTION_LABEL, marginBottom: 4 }}>Roles</div>
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                            {sortRoles(userRoles).map(r => (
-                              <span key={r.id} style={ROLE_CHIP}>{r.name}</span>
-                            ))}
-                          </div>
-                        </div>
-                      )
-                    })()}
-                  </span>
-                  {/* A comment posted on a companion in this bill's group: that bill's
-                      badge. One from a bill no longer in the group (split off since the
-                      page loaded) has no state or session here, so it links by id. */}
-                  {comment.billId && comment.billId !== bill.id && comment.billNumber && (
-                    <span style={{ marginLeft: 6 }}>
-                      {companionBadge(comment.billId, comment.billNumber, `posted-on-${comment.id}`, `This comment was posted on ${comment.billNumber}, a companion bill in this group.`)}
-                    </span>
-                  )}
-                  </span>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span title={absoluteTime(comment.createdAt)} style={{ fontSize: COMMENT_STYLE.dateSize, color: COMMENT_STYLE.dateColor, cursor: 'default' }}>{relativeTime(comment.createdAt)}</span>
-                    {(comment.userId === user?.id || user?.role === 'admin' || user?.role === 'owner') && editingCommentId !== comment.id && (
-                      <>
-                        {comment.userId === user?.id && (
-                          <button onClick={() => setEditingCommentId(comment.id)}
-                            style={{ fontSize: fontSize.sm, color: color.textMuted, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>
-                            Edit
-                          </button>
-                        )}
-                        <button onClick={() => handleDeleteComment(comment.id)}
-                          disabled={demoLocked}
-                          style={{ fontSize: fontSize.sm, color: color.textErrorRed, background: 'none', border: 'none', cursor: demoLocked ? 'not-allowed' : 'pointer', opacity: demoLocked ? 0.5 : 1, padding: 0 }}>
-                          Delete
-                        </button>
-                      </>
-                    )}
-                  </span>
-                </div>
-                {editingCommentId === comment.id
-                  ? (
-                    <div style={{ marginBottom: 8 }}>
-                      <RichTextEditor
-                        initialContent={comment.content}
-                        onSubmit={(html) => handleSaveEdit(comment.id, html)}
-                        onCancel={() => setEditingCommentId(null)}
-                        submitLabel="Save"
-                        allowEmpty={(comment.attachments?.length ?? 0) > 0}
-                        placeholder="Edit comment…"
-                        // eslint-disable-next-line jsx-a11y/no-autofocus -- pre-existing: focus follows the user's own click/Enter into edit mode, out of scope for this task's focus-management redesign
-                        autoFocus
-                      />
+            {threadItems(comments, thread).map((item, idx) => {
+              if (item.kind === 'activity') {
+                return (
+                  <Fragment key={`activity-${item.lines[0].key}`}>
+                    {idx > 0 && <ThreadRule />}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {item.lines.map(line => <ThreadLineView key={line.key} line={line} positionLabel={threadPositionLabel} renderBill={renderChangeBill} />)}
                     </div>
-                  )
-                  : comment.content.trim() && <div style={{ margin: '0 0 8px' }}><CommentContent content={comment.content} users={usersData} roles={rolesData} fontSize={COMMENT_STYLE.bodySize} /></div>
-                }
-                <CommentAttachments attachments={comment.attachments} />
-                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', position: 'relative' }}>
-                  {comment.reactions.map((r) => (
-                    <span key={r.emoji} style={{ position: 'relative', display: 'inline-block' }}
-                      onMouseEnter={(e) => {
-                        if (r.reactors.length === 0) return
-                        const tip = e.currentTarget.querySelector<HTMLElement>('.reaction-tip')
-                        if (tip) tip.style.display = 'block'
-                      }}
-                      onMouseLeave={(e) => {
-                        const tip = e.currentTarget.querySelector<HTMLElement>('.reaction-tip')
-                        if (tip) tip.style.display = 'none'
-                      }}
+                  </Fragment>
+                )
+              }
+              const { comment } = item
+              return (
+                <Fragment key={comment.id}>
+                {idx > 0 && <ThreadRule />}
+                <div id={`comment-${comment.id}`} className={newCommentIds.has(comment.id) ? 'comment-new' : ''} style={{ borderRadius: radius.md, boxShadow: flashedCommentId === comment.id ? `0 0 0 3px ${color.borderAmber}` : 'none', transition: 'box-shadow 0.6s ease' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                    {/* Comment header (name / title / date) — shared with the
+                        @-mention email's card row via COMMENT_STYLE; keep both in sync there. */}
+                    <span data-testid="comment-header-left">
+                    <span
+                      style={{ fontSize: COMMENT_STYLE.nameSize, fontWeight: COMMENT_STYLE.nameWeight, color: COMMENT_STYLE.nameColor, position: 'relative', cursor: 'default' }}
+                      onMouseEnter={() => setHoveredCommentUser(comment.id)}
+                      onMouseLeave={() => setHoveredCommentUser(null)}
                     >
-                      <button
-                        onClick={() => handleReaction(comment.id, r.emoji)}
-                        style={{
-                          fontSize: fontSize.sm, padding: '2px 8px', borderRadius: radius.xl, border: '1px solid',
-                          borderColor: r.userReacted ? color.accentBlueMuted : color.borderDefault,
-                          background: r.userReacted ? color.bgInfo : color.white,
-                          cursor: 'pointer',
+                      {comment.userName}
+                      {comment.userTitle && (
+                        <span style={{ fontSize: COMMENT_STYLE.titleSize, fontWeight: COMMENT_STYLE.titleWeight, color: COMMENT_STYLE.titleColor, marginLeft: 4 }}>{comment.userTitle}</span>
+                      )}
+                      {hoveredCommentUser === comment.id && (() => {
+                        const commenter = usersData.find(u => u.id === comment.userId)
+                        const userRoles = commenter?.roles ?? []
+                        if (userRoles.length === 0) return null
+                        return (
+                          <div style={{
+                            ...TOOLTIP_STYLE,
+                            position: 'absolute',
+                            left: 0,
+                            top: 'calc(100% + 4px)',
+                            transform: 'none',
+                            padding: '6px 12px',
+                          }}>
+                            <div style={{ ...SECTION_LABEL, marginBottom: 4 }}>Roles</div>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              {sortRoles(userRoles).map(r => (
+                                <span key={r.id} style={ROLE_CHIP}>{r.name}</span>
+                              ))}
+                            </div>
+                          </div>
+                        )
+                      })()}
+                    </span>
+                    </span>
+                    <span data-testid="comment-header-right" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      {/* A comment posted on a companion in this bill's group: that bill's badge, in the
+                          right-hand cluster just before the time so its place does not depend on the name's
+                          length. One from a bill no longer in the group links by id. */}
+                      {comment.billId && comment.billId !== bill.id && comment.billNumber && (
+                        <CompanionBadge billId={comment.billId} billNumber={comment.billNumber} groupBills={bill.groupBills} sentence={companionSentence('comment', comment.billNumber)} />
+                      )}
+                      <span title={absoluteTime(comment.createdAt)} style={{ fontSize: COMMENT_STYLE.dateSize, color: COMMENT_STYLE.dateColor, cursor: 'default' }}>{relativeTime(comment.createdAt)}</span>
+                      {(comment.userId === user?.id || user?.role === 'admin' || user?.role === 'owner') && editingCommentId !== comment.id && (
+                        <>
+                          {comment.userId === user?.id && (
+                            <button onClick={() => setEditingCommentId(comment.id)}
+                              style={{ fontSize: fontSize.sm, color: color.textMuted, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>
+                              Edit
+                            </button>
+                          )}
+                          <button onClick={() => handleDeleteComment(comment.id)}
+                            disabled={demoLocked}
+                            style={{ fontSize: fontSize.sm, color: color.textErrorRed, background: 'none', border: 'none', cursor: demoLocked ? 'not-allowed' : 'pointer', opacity: demoLocked ? 0.5 : 1, padding: 0 }}>
+                            Delete
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  {editingCommentId === comment.id
+                    ? (
+                      <div style={{ marginBottom: 8 }}>
+                        <RichTextEditor
+                          initialContent={comment.content}
+                          onSubmit={(html) => handleSaveEdit(comment.id, html)}
+                          onCancel={() => setEditingCommentId(null)}
+                          submitLabel="Save"
+                          allowEmpty={(comment.attachments?.length ?? 0) > 0}
+                          placeholder="Edit comment…"
+                          // eslint-disable-next-line jsx-a11y/no-autofocus -- pre-existing: focus follows the user's own click/Enter into edit mode, out of scope for this task's focus-management redesign
+                          autoFocus
+                        />
+                      </div>
+                    )
+                    : comment.content.trim() && <div style={{ margin: '0 0 8px' }}><CommentContent content={comment.content} users={usersData} roles={rolesData} fontSize={COMMENT_STYLE.bodySize} /></div>
+                  }
+                  <CommentAttachments attachments={comment.attachments} />
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', position: 'relative' }}>
+                    {comment.reactions.map((r) => (
+                      <span key={r.emoji} style={{ position: 'relative', display: 'inline-block' }}
+                        onMouseEnter={(e) => {
+                          if (r.reactors.length === 0) return
+                          const tip = e.currentTarget.querySelector<HTMLElement>('.reaction-tip')
+                          if (tip) tip.style.display = 'block'
+                        }}
+                        onMouseLeave={(e) => {
+                          const tip = e.currentTarget.querySelector<HTMLElement>('.reaction-tip')
+                          if (tip) tip.style.display = 'none'
                         }}
                       >
-                        {r.emoji} {r.count}
-                      </button>
-                      <span className="reaction-tip" style={{
-                        display: 'none',
-                        position: 'absolute',
-                        bottom: 'calc(100% + 6px)',
-                        left: 0,
-                        background: color.tooltipBg,
-                        color: color.textOnFill,
-                        fontSize: fontSize.sm,
-                        borderRadius: radius.sm,
-                        padding: '6px 10px',
-                        whiteSpace: 'nowrap',
-                        zIndex: 10,
-                        pointerEvents: 'none',
-                        lineHeight: 1.6,
-                      }}>
-                        {r.reactors.map((reactor) => (
-                          <div key={reactor.name}>
-                            <span style={{ fontWeight: fontWeight.semibold }}>{reactor.name}</span>
-                            {reactor.title && <span style={{ color: color.borderStrong, marginLeft: 4 }}>{reactor.title}</span>}
-                          </div>
-                        ))}
-                        <span style={{
+                        <button
+                          onClick={() => handleReaction(comment.id, r.emoji)}
+                          style={{
+                            fontSize: fontSize.sm, padding: '2px 8px', borderRadius: radius.xl, border: '1px solid',
+                            borderColor: r.userReacted ? color.accentBlueMuted : color.borderDefault,
+                            background: r.userReacted ? color.bgInfo : color.white,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {r.emoji} {r.count}
+                        </button>
+                        <span className="reaction-tip" style={{
+                          display: 'none',
                           position: 'absolute',
-                          top: '100%',
-                          left: 12,
-                          width: 0, height: 0,
-                          borderLeft: '5px solid transparent',
-                          borderRight: '5px solid transparent',
-                          borderTop: `6px solid ${color.tooltipBg}`,
-                        }} />
+                          bottom: 'calc(100% + 6px)',
+                          left: 0,
+                          background: color.tooltipBg,
+                          color: color.textOnFill,
+                          fontSize: fontSize.sm,
+                          borderRadius: radius.sm,
+                          padding: '6px 10px',
+                          whiteSpace: 'nowrap',
+                          zIndex: 10,
+                          pointerEvents: 'none',
+                          lineHeight: 1.6,
+                        }}>
+                          {r.reactors.map((reactor) => (
+                            <div key={reactor.name}>
+                              <span style={{ fontWeight: fontWeight.semibold }}>{reactor.name}</span>
+                              {reactor.title && <span style={{ color: color.borderStrong, marginLeft: 4 }}>{reactor.title}</span>}
+                            </div>
+                          ))}
+                          <span style={{
+                            position: 'absolute',
+                            top: '100%',
+                            left: 12,
+                            width: 0, height: 0,
+                            borderLeft: '5px solid transparent',
+                            borderRight: '5px solid transparent',
+                            borderTop: `6px solid ${color.tooltipBg}`,
+                          }} />
+                        </span>
                       </span>
-                    </span>
-                  ))}
-                  <button
-                    aria-label="Add reaction"
-                    onClick={() => setOpenPickerFor(openPickerFor === comment.id ? null : comment.id)}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 1,
-                      background: 'none',
-                      border: `1px solid ${color.borderDefault}`,
-                      borderRadius: radius.xl,
-                      padding: '2px 8px',
-                      cursor: 'pointer',
-                      color: color.textMuted,
-                      fontSize: fontSize.sm,
-                    }}
-                  >
-                    <span className="material-symbols-outlined" style={{ fontSize: fontSize.lg }}>add_reaction</span>
-                  </button>
-                  {openPickerFor === comment.id && (
-                    <div style={{ position: 'absolute', bottom: '100%', left: 0, zIndex: 20, marginBottom: 4 }}>
-                      <ReactionPicker
-                        onSelect={(emoji) => { handleReaction(comment.id, emoji); setOpenPickerFor(null) }}
-                      />
-                    </div>
-                  )}
+                    ))}
+                    <button
+                      aria-label="Add reaction"
+                      onClick={() => setOpenPickerFor(openPickerFor === comment.id ? null : comment.id)}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 1,
+                        background: 'none',
+                        border: `1px solid ${color.borderDefault}`,
+                        borderRadius: radius.xl,
+                        padding: '2px 8px',
+                        cursor: 'pointer',
+                        color: color.textMuted,
+                        fontSize: fontSize.sm,
+                      }}
+                    >
+                      <span className="material-symbols-outlined" style={{ fontSize: fontSize.lg }}>add_reaction</span>
+                    </button>
+                    {openPickerFor === comment.id && (
+                      <div style={{ position: 'absolute', bottom: '100%', left: 0, zIndex: 20, marginBottom: 4 }}>
+                        <ReactionPicker
+                          onSelect={(emoji) => { handleReaction(comment.id, emoji); setOpenPickerFor(null) }}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-              </Fragment>
-            ))}
-            {thread.after.map(line => <ThreadLineView key={line.key} line={line} positionLabel={threadPositionLabel} renderBill={renderChangeBill} />)}
+                </Fragment>
+              )
+            })}
             <div style={{ marginTop: 12 }}>
               {/* Key on the bill so navigating to another bill remounts a fresh,
                   empty composer. Without this, the unkeyed editor keeps the prior
@@ -3506,7 +3527,7 @@ export function BillDetail() {
                 if (value === null) {
                   delete newValues[fieldId]
                 } else {
-                  newValues[fieldId] = { value, setBy, updatedAt: new Date().toISOString() }
+                  newValues[fieldId] = { value, setBy, updatedAt: displayNowIso() }
                 }
                 return { ...prev, customFieldValues: newValues }
               })
@@ -3535,7 +3556,7 @@ export function BillDetail() {
                     onChange={(p) => {
                       setPosition(p)
                       if (p) {
-                        setPositionMeta({ setByName: displayName(user!), updatedAt: new Date().toISOString() })
+                        setPositionMeta({ setByName: displayName(user!), updatedAt: displayNowIso() })
                       } else {
                         setPositionMeta(null)
                       }

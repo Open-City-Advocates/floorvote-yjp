@@ -3,7 +3,7 @@ import { eq, asc } from 'drizzle-orm'
 import { requireAuth } from '../middleware/auth'
 import { getDb } from '../db/client'
 import { associationConfig, customFieldDefinitions } from '../db/schema'
-import { ensureAssociationName } from '../lib/associationName'
+import { ensureAssociationName, associationNameFrom } from '../lib/associationName'
 import { getAccountDeletionEnabled } from '../lib/accountDeletion'
 import { notificationEmailsEnabled, readWeekAheadDay } from '../lib/notificationEmails'
 import { attachmentsEnabled, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_COMMENT } from '../lib/attachments'
@@ -11,10 +11,10 @@ import { loadEffectiveTaxonomy } from '../lib/taxonomy'
 import { centralFetch } from '../lib/centralFetch'
 import { readCentralDashboardUrl, readStateAttribution, readStateCapabilities } from '../lib/bodyEvents'
 import { resolveOrgNoun } from '../../../shared/orgNoun'
-import { PRODUCT_NAME } from '../../../shared/brand'
 import { parseEmailList } from '../../../shared/operator'
 import type { AppEnv } from '../types'
 import { errorText } from '../../../shared/errorText'
+import { datedDemo } from '../lib/demoClock'
 
 export const configRouter = new Hono<AppEnv>()
 
@@ -41,7 +41,6 @@ export function computeMultiState(state: string | undefined, coverageRaw: string
 
 configRouter.use('*', requireAuth)
 
-const DEFAULT_ASSOCIATION_NAME = PRODUCT_NAME
 const DEFAULT_POSITION_VOCABULARY = ['Support', 'Oppose', 'Amend', 'Monitor', 'No Position']
 
 // GET /config — public (auth required, not admin)
@@ -69,18 +68,7 @@ configRouter.get('/', async (c) => {
     readWeekAheadDay(db),
   ])
 
-  let associationName: string
-  if (nameRow) {
-    try {
-      associationName = JSON.parse(nameRow.value) as string
-    } catch {
-      associationName = nameRow.value
-    }
-  } else if (c.env.ASSOCIATION_NAME) {
-    associationName = c.env.ASSOCIATION_NAME
-  } else {
-    associationName = DEFAULT_ASSOCIATION_NAME
-  }
+  const associationName = associationNameFrom(nameRow, c.env)
 
   const positionVocabulary: string[] = safeJsonParse(posVocabRow?.value ?? null) ?? DEFAULT_POSITION_VOCABULARY
 
@@ -231,7 +219,12 @@ configRouter.get('/', async (c) => {
   // reset, and on every non-demo tenant.
   const demoResetAt = demoResetAtRow?.value
 
-  return c.json({ associationName, positionVocabulary, state: c.env.STATE ?? '', states, multiState, sessions, orgNoun, instanceDomains, demoMode, demoLocked, demoResetAt, modules, operator, attribution, centralDashboardUrl: centralDashboardUrl ?? undefined, accountDeletionEnabled, notificationEmailsEnabled: emailsOn, weekAheadDay, tagTaxonomy, demoBanner, capabilities,
+  // The Demo date and its offset from the real day, only on a demo whose seed declares one. The
+  // client measures its relative times from the real clock minus the offset; every other
+  // instance leaves both out and reads the real clock.
+  const dated = datedDemo(c.env)
+
+  return c.json({ associationName, positionVocabulary, state: c.env.STATE ?? '', states, multiState, sessions, orgNoun, instanceDomains, demoMode, demoLocked, demoResetAt, ...(dated ? { demoDate: dated.date, demoOffsetDays: dated.offsetDays } : {}), modules, operator, attribution, centralDashboardUrl: centralDashboardUrl ?? undefined, accountDeletionEnabled, notificationEmailsEnabled: emailsOn, weekAheadDay, tagTaxonomy, demoBanner, capabilities,
     // Comment attachments (#465): their limits, or null while they are off.
     attachments: attachmentsEnabled(c.env) ? { maxBytes: MAX_ATTACHMENT_BYTES, maxPerComment: MAX_ATTACHMENTS_PER_COMMENT } : null,
     deepAnalysis: c.env.DEEP_ANALYSIS_ENABLED === 'true',

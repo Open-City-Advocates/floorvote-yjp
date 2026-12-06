@@ -15,13 +15,14 @@ import { importProviderMeasures, isSnapshotProvider, runSnapshotSync } from '../
 import { runBodyEventJob } from '../cron/body-events'
 import { groupByIngestQueue, ingestQueueForBill, ingestQueueForId, providerConfigured } from '../lib/providerRouting'
 import { claimState, listStateOwnership, loadStateOwners, ownerOf } from '../lib/stateProviders'
-import { applyCutover, applyUndo, CutoverError, cutoverReport, planCutover, planUndo, undoReport } from '../lib/cutover'
+import { applyCutover, applyUndo, CutoverError, cutoverReport, planCutover, planUndo, queueMovedBillIngests, undoReport, type MovedIngests } from '../lib/cutover'
 import { runAnomalyWatch } from '../lib/anomalyWatch'
 import { nowDb } from '../lib/dbTime'
 import { providerContext } from '../lib/providerContext'
 import type { BillMessage, Env, IngestorMessage, NotificationMessage } from '../types'
 import { getTenantQueue } from '../lib/tenantQueue'
 import { deliverBatchToTenant } from '../lib/tenantDelivery'
+import { resendBills } from '../lib/resendBills'
 import { queuesRestEnabled } from '../lib/queuesRest'
 import { guardCallerTenantParam } from '../lib/callerTenant'
 import { parseHandle, toHandle } from '../lib/billHandle'
@@ -114,7 +115,9 @@ adminRoutes.post('/state-providers/:state', async (c) => {
 // ?confirm=true: it reads the new provider's feed, reports matched and
 // unmatched bills, calendar entries, and people, and writes nothing but the API call log. With
 // confirm, every matched bill keeps its row id and handle, ownership flips
-// last, and the new provider's sync runs at once. Operator-only, like the
+// last, and the new provider's sync runs at once, unless ?sync=false: then
+// only the moved bills' first ingests are queued, so the central keeps
+// exactly the bills it holds. Operator-only, like the
 // claim, so it isn't on the tenant surface allowlist.
 adminRoutes.post('/state-providers/:state/cutover', async (c) => {
   const state = c.req.param('state').toUpperCase()
@@ -127,15 +130,26 @@ adminRoutes.post('/state-providers/:state/cutover', async (c) => {
     // ?calendar=false skips the dry run's calendar preview, which costs LIMS a details call per bill with entries.
     const plan = await planCutover(c.env, db, state, body.provider, { dryRun, calendar: c.req.query('calendar') !== 'false' })
     if (dryRun) return c.json({ dryRun: true, ...cutoverReport(plan) })
-    const { id } = await applyCutover(c.env, db, plan)
+    const skipSync = c.req.query('sync') === 'false'
+    const { id, slugs, sessionsSyncOff } = await applyCutover(c.env, db, plan, { syncOff: skipSync })
     // The new provider's first pass stores its records under the kept ids and
     // queues the moved bills' first ingests. If it fails, the hourly sync runs it.
-    let sync: { passes: Awaited<ReturnType<typeof runSnapshotSync>> } | { error: string }
-    try {
-      sync = { passes: await runSnapshotSync(plan.to, c.env, db, { force: true }) }
-    } catch (err) {
-      console.error(`[cutover] ${plan.to.id}'s first sync of ${state} failed; the hourly sync will retry:`, errorText(err), err)
-      sync = { error: err instanceof Error ? err.message : String(err) }
+    // ?sync=false skips that pass and queues only the moved bills' first ingests, for a central that keeps just the bills it holds.
+    let sync: { passes: Awaited<ReturnType<typeof runSnapshotSync>> } | MovedIngests | { skipped: true; error: string } | { error: string }
+    if (skipSync) {
+      try {
+        sync = await queueMovedBillIngests(c.env, db, plan, id, sessionsSyncOff)
+      } catch (err) {
+        console.error(`[cutover] queueing ${plan.to.id}'s first ingests of ${state} failed; the moved bills wait for a sync:`, errorText(err), err)
+        sync = { skipped: true, error: err instanceof Error ? err.message : String(err) }
+      }
+    } else {
+      try {
+        sync = { passes: await runSnapshotSync(plan.to, c.env, db, { force: true }) }
+      } catch (err) {
+        console.error(`[cutover] ${plan.to.id}'s first sync of ${state} failed; the hourly sync will retry:`, errorText(err), err)
+        sync = { error: err instanceof Error ? err.message : String(err) }
+      }
     }
     const report = cutoverReport(plan)
     return c.json({
@@ -143,6 +157,7 @@ adminRoutes.post('/state-providers/:state/cutover', async (c) => {
       bills: { matched: report.bills.matched, tracked: report.bills.tracked,
         unmatched: { old: report.bills.unmatched.old.length, new: report.bills.unmatched.new.length } },
       people: { matched: report.people.matched, weak: report.people.weak, bioguide: report.people.bioguide },
+      slugs,
       sync,
     })
   } catch (err) {
@@ -637,6 +652,33 @@ adminRoutes.post('/refresh-stubs/:tenantId', async (c) => {
 // LegiScan-free guarantee, same optional ?state= filter.
 adminRoutes.post('/refresh-metadata/:tenantId', async (c) => {
   return refreshTenantLinks(c, { tenantId: c.req.param('tenantId'), matched: true, flag: 'metadataOnly' })
+})
+
+// POST /admin/resend-bills
+// Body: { billIds: number[] }. Sends metadataOnly for exactly those bills to every
+// tenant linked to them in bill_tenants, whatever the link's match type (a stub, a
+// bill analyzed and no longer matched, a matched bill). The tenant re-reads central's
+// copy of each, so history, sponsors, and the other fields follow a repair of central's
+// rows (scripts/dedupe-seed-child-rows.ts). The message carries no match type, so the
+// tenant keeps the one it has. No provider calls, no AI runs. Bills no tenant links are
+// skipped. A tenant with no delivery path is named in `dropped`, and one whose send threw in
+// `failed`; the others still get theirs. It is the second step of the manual repair in
+// scripts/dedupe-seed-child-rows.ts, which writes the ids this takes.
+const RESEND_BILLS_MAX = 5000
+adminRoutes.post('/resend-bills', async (c) => {
+  const raw = (await c.req.json().catch(() => null)) as { billIds?: unknown } | null
+  const ids = raw?.billIds
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > RESEND_BILLS_MAX
+      || !ids.every(n => Number.isInteger(n) && n > 0)) {
+    return c.json({ error: `billIds must be 1 to ${RESEND_BILLS_MAX} positive integers` }, 400)
+  }
+  const billIds = [...new Set(ids as number[])]
+  const r = await resendBills(c.env, drizzle(c.env.DB, { schema }), billIds)
+  return c.json({
+    ok: true, bills: billIds.length, queued: r.queued,
+    ...(r.dropped.length > 0 ? { dropped: r.dropped } : {}),
+    ...(r.failed.length > 0 ? { failed: r.failed } : {}),
+  })
 })
 
 // POST /admin/backfill-stub-actions/:tenantId

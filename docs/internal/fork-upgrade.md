@@ -1,6 +1,6 @@
 # Moving a Fork onto Upstream
 
-This guide is for a downstream fork that runs DC from the Council's LIMS in production and wants to run upstream FloorVote instead. It was written for, and rehearsed on, the Open-City-Advocates fork (`oca-production` at `dfb763d`, October 2, 2026). That fork's DC work is @anotherpanacea-eng's (#206, #214, #216, #217, #218, and #254–#259), and upstream's provider model (#283) is built from it, so most of the fork's DC code now has an upstream home. Another fork that runs its own features on top of upstream can use the same steps.
+This guide is for a downstream fork that runs DC from the Council's LIMS in production and wants to run upstream FloorVote instead. It was written for, and rehearsed on, a downstream fork's production branch, as of October 2026. That fork's DC work is @anotherpanacea-eng's (#206, #214, #216, #217, #218, and #254–#259), and upstream's provider model (#283) is built from it, so most of the fork's DC code now has an upstream home. Another fork that runs its own features on top of upstream can use the same steps.
 
 Upgrade to an upstream release that includes the provider model: `main` once #358 merges (closing #303), `provider-model` until then. The commands below call it `<ref>`.
 
@@ -42,7 +42,7 @@ git cherry-pick -x <sha>   # each fork-only commit, oldest first
 
 A worktree keeps your production checkout, and its gitignored `wrangler.toml` files, as they are. Copy those files into the new worktree. They need no changes beyond the ones under "Before You Deploy."
 
-What to keep from `oca-production`:
+What to keep from your fork's production branch:
 
 | The fork's feature | Upstream | What to do |
 |---|---|---|
@@ -50,7 +50,7 @@ What to keep from `oca-production`:
 | Council calendar sync, `/bills/council-events`, the instance's Council mirror (`api/src/lib/councilCalendar.ts`) | Body events (#297) | Drop it |
 | Council calendar settings (`CouncilCalendarSettings`) | Event rules (#298) | Drop it |
 | DC deadlines | Deadline calendar entries (#295) | Drop it |
-| DC explainers for bill types and statuses | The status vocabulary and `/bills/labels` (#291) | Drop it |
+| DC explainers for bill types and statuses | Removed: FloorVote writes no procedural explainers (#1099); the vocabulary keeps labels | Drop it |
 | Per-member votes on bill pages | Upstream since #214 | Drop it |
 | A roundtable linked to its hearing notice | Body event agenda links (#297) | Drop it |
 | Council directory, committees, membership history, and the People page (central 0022–0024, `dccouncil-directory.ts`, `council-changes.ts`, `/bills/council-directory`) | None | Cherry-pick it |
@@ -67,7 +67,7 @@ When porting what you keep:
 - **Council rows become body events.** Upstream's mirror takes over each `source = 'council'` row as `source = 'body'`, under the same id and UID. Code that selects `source = 'council'`, as the fork's hearing briefs (`deepAnalysis.ts`, `deepApi.ts`) and event popover do, must select `source IN ('body', 'council')` instead, or it finds nothing once the mirror has run. The mirror only takes over rows in its window (a month back and four ahead), so older Council rows stay `'council'` for good. Existing rows that point at a Council event's id stay valid.
 - **Key what you keep to upstream's ids.** Point CRM and analysis rows at instance bill ids, central `people_id` (LIMS keeps its packed range), and committees by the central `committee_id` instances get from `body-event-options`, not by display names. Build and parse bill handles with the shared helpers (`shared/billHandle.ts`), never by matching a prefix: handles moved from `legiscan:` to the neutral `bill:` (#305), and a row may hold either. Hearing UIDs keep their form for good.
 - **Nothing may write `council_events` or read `lims_records`.** Migration 0029 drops `lims_records`, and `council_events` is left only for you to drop.
-- **Read a member's title from `users.title`.** Instance migration 0105 adds `users.title` and copies `users.subtitle` into it, and migration 0120 copies any `subtitle` that has no `title` across (a `title` already set wins). Upstream's code reads and writes only `title`, and its API no longer accepts or returns `subtitle`. The `subtitle` column itself is dropped in a later release, so fork code that reads or writes a member's `subtitle` should move to `title` now, since any query that names the column fails once it is gone.
+- **Read a member's title from `users.title`.** Instance migration 0105 adds `users.title` and copies `users.subtitle` into it, and migration 0120 copies any `subtitle` that has no `title` across (a `title` already set wins). Migration 0128 then drops `users.subtitle`. Upstream's code reads and writes only `title`, and its API no longer accepts or returns `subtitle`. Move any fork code that reads or writes a member's `subtitle` to `title` before you apply 0128, since any query that names the column fails once it is gone. Because a deploy applies migrations before it swaps the Worker, a fork whose deployed build still names `subtitle` should first ship a build without it, then take 0128 in a later deploy.
 
 ## Migrations Coexist by Filename
 
@@ -101,7 +101,7 @@ When upstream changes a feature you extended, such as a simpler event-rules UI (
 
 ## Before You Deploy
 
-1. **Configuration.** Your gitignored `central/wrangler.toml` names `src/index-legiscan.ts` and `migrations-legiscan`, which still work as aliases of `src/index.ts` and `migrations`. Switch to the neutral names when you like. Keep the `LIMS_API_KEY` secret (claiming DC for LIMS needs it), the hourly cron, and `LIMS_INGESTOR_QUEUE` with its consumer at `max_concurrency = 1` (LIMS answers 429 above about two concurrent requests). Compare the rest with `central/wrangler.example.toml`. Deploy central before the instances. Each instance's footer credit comes from central now (DC's from the LIMS provider's own declaration), so the LIMS credit is there when the tenant upgrades. Each instance can then drop `DATA_SOURCES = "lims"`, and one that still sets it is unaffected. Its `PROVIDER` var is no longer read. Keep your deep analysis vars if you ported that feature.
+1. **Configuration.** Your gitignored `central/wrangler.toml` must name `src/index.ts` and `migrations`. The older LegiScan-named entry file and migrations folder no longer exist, so a config that still names them fails to deploy: switch before you upgrade (see the release notes). Keep the `LIMS_API_KEY` secret (claiming DC for LIMS needs it), the hourly cron, and `LIMS_INGESTOR_QUEUE` with its consumer at `max_concurrency = 1` (LIMS answers 429 above about two concurrent requests). Compare the rest with `central/wrangler.example.toml`. Deploy central before the instances. Each instance's footer credit comes from central now (DC's from the LIMS provider's own declaration), so the LIMS credit is there when the tenant upgrades. Each instance can then drop `DATA_SOURCES = "lims"`, and one that still sets it is unaffected. Its `PROVIDER` var is no longer read. Keep your deep analysis vars if you ported that feature.
 2. **Rehearse on copies.** Export each database, read-only, from your production checkout (so wrangler finds the bindings), into a directory outside both checkouts: the exports hold members' emails and sign-in history, and `.gitignore` doesn't cover `*.sql`. A D1 export holds up the database's other queries while it runs, so start it away from the top of the hour. Then run the rehearsal from your upgrade branch, with absolute paths:
 
    ```bash
@@ -137,7 +137,7 @@ When upstream changes a feature you extended, such as a simpler event-rules UI (
 
 Deploy central, claim DC, then deploy every instance, all before the next top of the hour. The first DC sync after the upgrade runs then and sends each instance its notifications, which each instance should take in on upstream's code.
 
-**A fork on a build older than v2026.10.0** (before the ownership table, #303) upgrades in two steps. Deploy v2026.10.0 first, with `LIMS_STATES` set, and let one top-of-the-hour sync write DC's ownership row. Then deploy this release. That closes the late-claim window, and the claim step below finds DC already owned.
+**A fork on a build older than v2026.10.0** (before the ownership table, #303) can upgrade in one deploy: the claim step below writes DC's ownership row, as long as it runs before the next top of the hour. To remove that late-claim window entirely, deploy v2026.10.0 first, with `LIMS_STATES` set, and let one top-of-the-hour sync write the row. Then deploy this release, and the claim step finds DC already owned.
 
 1. **Central.** `cd central && npm run deploy:central`. It builds the dashboard, applies the migrations, and deploys, so the code follows the migrations within a minute or so. Start at least 15 minutes after the hour, once the LIMS ingestor queue shows no backlog in the Cloudflare dashboard, so the old code's hourly LIMS pass isn't running.
 

@@ -11,8 +11,10 @@ import { filedSlug } from '../lib/sessionSlug'
 import { centralFetch } from '../lib/centralFetch'
 import { chunkedForms, normalizeHandle, parseHandle, toHandle } from '../../../shared/billHandle'
 import { loadUpcomingDemoHearings } from '../lib/demoCalendar'
+import { demoToday } from '../lib/demoClock'
 import { myGroupVote } from '../lib/companionGroups'
 import { billsAs } from './billsApi/query'
+import { countGroups } from './billsApi/groupList'
 import { getNewMatchMinRelevance, newMatchWhere } from '../lib/newMatch'
 import { pendingInviteWhere } from '../lib/pendingInvite'
 import { errorText } from '../../../shared/errorText'
@@ -25,10 +27,11 @@ const CALENDAR_UPCOMING_DAYS = 30
 
 statsRouter.get('/', async (c) => {
   const db = getDb(c.env.DB)
-  const today = new Date().toISOString().slice(0, 10)
-  const in30 = new Date(Date.now() + CALENDAR_UPCOMING_DAYS * 86400_000).toISOString().slice(0, 10)
+  const today = demoToday(c.env)
+  const in30 = demoToday(c.env, CALENDAR_UPCOMING_DAYS)
   const [billCount, memberCount, calUpcoming, dateFieldUpcoming] = await Promise.all([
-    db.select({ count: count() }).from(bills).get(),
+    // Counted as the bills page counts its unfiltered total, a companion group once, so the two numbers agree.
+    countGroups(db, undefined),
     // Members = users who are not deactivated and not a pending invite, the same split the Members
     // admin page shows. Deliberately NOT keyed on a live `sessions` row: those are ephemeral (deleted
     // on logout, role/deactivation change, and expiry), which would undercount real members. Nor on a
@@ -64,7 +67,7 @@ statsRouter.get('/', async (c) => {
   }
 
   return c.json({
-    billCount: billCount?.count ?? 0,
+    billCount,
     memberCount: memberCount?.count ?? 0,
     calendarUpcomingCount: (calUpcoming?.count ?? 0) + dateFieldUpcoming.length,
     calendarUpcomingDays: CALENDAR_UPCOMING_DAYS,
@@ -215,7 +218,7 @@ async function fetchUpcomingHearings(
     // Demo instances have a frozen bill set; serve synthetic, now-relative hearings
     // seeded into the tenant calendar_events table so the widget always has fresh data
     // and matches the Calendar section and bill detail page. No central call.
-    centralResults = await loadUpcomingDemoHearings(db, lookaheadDays)
+    centralResults = await loadUpcomingDemoHearings(db, lookaheadDays, demoToday(c.env))
   } else {
     // Scope to the tenant's prioritized bills only (the widget shows hearings
     // for prioritized bills). Send their LegiScan ids so central filters

@@ -203,9 +203,9 @@ describe('runDemoReset with the default seed', () => {
     await clearDb()
   })
 
-  it('is the only registered seed', () => {
+  it('registers the current demo seed and the dated one beside it', () => {
     expect(seed.slug).toBe('lake-michigan')
-    expect(Object.keys(DEMO_SEEDS)).toEqual(['lake-michigan', ...Object.keys(OCA_DEMO_SEEDS)]) // OCA fork hook: the fork's own seeds follow upstream's
+    expect(Object.keys(DEMO_SEEDS)).toEqual(['lake-michigan', 'lake-michigan-2026-03', ...Object.keys(OCA_DEMO_SEEDS)]) // OCA fork hook: the fork's own seeds follow upstream's
   })
 
   it('defaults to lake-michigan when DEMO_SEED is unset', () => {
@@ -253,6 +253,15 @@ describe('runDemoReset with the default seed', () => {
     expect(JSON.parse(row!.value)).toContain('Demo — ')
   })
 
+  it('writes a dated seed\'s organization name bare: its marker says Demo on every page', async () => {
+    const dated = DEMO_SEEDS['lake-michigan-2026-03']
+    await runDemoReset(env.DB, dated)
+    const row = await env.DB.prepare(
+      `SELECT value FROM association_config WHERE key = 'association_name'`
+    ).first<{ value: string }>()
+    expect(JSON.parse(row!.value)).toBe(dated.associationName)
+  })
+
   it('writes the seed banner copy into config', async () => {
     await runDemoReset(env.DB, seed)
     const row = await env.DB.prepare(
@@ -291,13 +300,13 @@ describe('runDemoReset with the default seed', () => {
     expect(await countRows('roles')).toBe(seed.roles.length)
   })
 
-  it('seeds each persona\'s title into users.title alone, leaving the not-yet-dropped subtitle column null', async () => {
+  it('seeds each persona\'s title into users.title, the only column for it', async () => {
     await runDemoReset(env.DB, seed)
-    const { results } = await env.DB.prepare('SELECT id, title, subtitle FROM users').all<{ id: string; title: string | null; subtitle: string | null }>()
+    const { results } = await env.DB.prepare('SELECT * FROM users').all<Record<string, unknown>>()
     expect(results.length).toBe(seed.users.length)
     expect(results.filter(r => r.title !== null).length).toBeGreaterThan(0)
     expect(Object.fromEntries(results.map(r => [r.id, r.title]))).toEqual(Object.fromEntries(seed.users.map(u => [u.id, u.title])))
-    for (const r of results) expect(r.subtitle, r.id).toBeNull()
+    for (const r of results) expect(r, String(r.id)).not.toHaveProperty('subtitle')
   })
 
   it('derives its keep-lists from the seed, not a hardcoded id list', async () => {

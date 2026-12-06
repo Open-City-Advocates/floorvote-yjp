@@ -1,17 +1,13 @@
 ---
-title: "Bill tracking features for policy teams"
-description: "AI bill summaries with member voting, comments, official team positions, email digests, and hearing calendars for teams tracking state and federal legislation."
+title: "Free legislative tracking features for teams"
+description: "AI bill summaries with inline citations, member voting, comments, official team positions, email digests, and hearing calendars across all 50 states, DC, and Congress."
 ---
 
 # What can FloorVote do?
 
-FloorVote is an open, self-hostable bill tracker for any team that tracks legislation—automatic bill summaries, member voting, email notifications, and hearing calendars, all for about $5-7/month in infrastructure.
+FloorVote is free, open source legislative tracking software that you deploy on your own Cloudflare account. It monitors legislation across all 50 states, DC, and Congress, surfacing the bills that matter to your team — filtered by your keywords, and summarized, scored, and tagged by AI according to your instructions.
 
-FloorVote monitors state and federal legislation and surfaces the bills that matter to your team—filtered by your keywords and summarized and tagged by AI according to your instructions. Your team can comment and vote on the bills, and your team can set an official position.
-
-FloorVote can be used by individuals or teams, but it's especially powerful for teams, whether big or small. Instead of everyone on a team monitoring bills on their own and comparing notes over email or in meetings, FloorVote gives the whole team one shared place to watch, discuss, and respond to the bills that matter to them.
-
-Each team gets a private, isolated deployment with its own database, member roster, bill list, activity feed, and calendar.
+Instead of everyone on a team checking legislature websites on their own and trading spreadsheets over email, FloorVote gives the whole team one shared workspace to review bills, vote, discuss, track hearings, and record official positions. Each team gets a private, isolated instance with its own database, member roster, bill list, activity feed, and calendar.
 
 ## Set keywords for the topics you care about
 
@@ -43,26 +39,26 @@ Once the team has talked a bill through, admins can set the team's official posi
 
 Admins decide whether FloorVote emails members at all, and each person chooses which emails they get.
 
-**Admins:** in the **Emails** box on the Config page, **Send email to members** is the one switch. Turn it off and FloorVote stops the email digest, the week ahead email, and mention and reply emails for everyone, after asking you to confirm. Sign-in links, invites, and email-change confirmations still send, and people still see mentions and replies in FloorVote. The same box sets **Week ahead email day**, the day that email goes out for everyone, so you know when events need to be on the calendar. It starts on Friday for a new instance.
+**Admins:** in the **Emails** box on the Config page, **Send email to members** is the one switch. Turn it off and FloorVote stops the email digest, the week ahead email, short-notice hearing alerts, and mention and reply emails for everyone, after asking you to confirm. Sign-in links, invites, and email-change confirmations still send, and people still see mentions and replies in FloorVote. The same box sets **Week ahead email day**, the day that email goes out for everyone, so you know when events need to be on the calendar. It starts on Friday for a new instance.
 
 **Everyone:** each person's own settings are on the **Notifications** tab, next to Account. It looks the same for every role, and each setting says what it does.
 
-- **Email digest.** One email that sums up what changed on your bills since the last one, sent only when something changed. In the menu beside its heading, each person chooses how often: every morning, or once a week on a weekday they pick. It has three parts:
-  - **Changes to bills marked as priorities by your team:** status changes, hearings, positions, and comments on them.
+- **Email digest.** One email that sums up activity on your team's bills, sent only when something changed. In the menu beside its heading, each person chooses how often: every morning, or once a week on a weekday they pick. It has three parts:
+  - **Activity on prioritized bills:** legislative activity and FloorVote activity, like comments and team positions.
   - **New bills that may be relevant to your team:** bills that just matched your team's keywords.
-  - **Saved views you follow:** you get what changed in each one you follow, even with the other two parts off. A saved view is a filtered list of bills; follow one by clicking the envelope beside it in the Views menu on the Bills page. They show as chips, and you can remove one there.
+  - **Views you follow:** you get what changed in each one you follow, even with the other two parts off. A view is a filtered list of bills; to follow one, click the envelope beside it in the Views menu on the Bills page. They show as chips, and you can remove one there.
 
-  A bill with a priority that's also in a view you follow appears once, under priority bills. If you've turned that part off, it appears in the view.
-- **Week ahead email.** Next week's hearings on your team's priority bills and events on your team calendar. The card says which day it's sent.
-- **Comments.** Mentions of you always send an email. "Someone replies on a bill you commented on" has your own switch, and covers FloorVote and email.
+  A bill with a priority that's also in a view you follow appears once, under prioritized bills. If you've turned that part off, it appears in the view.
+- **Hearings and team events.** One switch, **Get hearing emails**, covers two emails: the week ahead email, with hearings on prioritized bills and events on your team calendar for the upcoming week (the card says which day it's sent), and an email right away when a hearing on a prioritized bill is set, moved, or cancelled with less than two business days' notice.
+- **Comments.** Mentions of you, your role, @admins, or @everyone always send an email. "Someone replies on a bill you commented on" has your own switch, and covers FloorVote and email.
 
 Everything starts on for every person, with the digest every morning. When an admin has turned off email to members, a line at the top of the tab says so, and the email settings are disabled. The replies switch still works, since it also covers FloorVote. (If your instance calls its group something else, such as a coalition, the settings on that tab use that word.) Links in emails go straight to the setting that stops them, and older links still land in the right place.
 
 ## Feed
 
-A single feed shows everything happening across your tracked bills and your team—new bills, comments, votes, and position changes—so members can easily stay on top of the conversation.
+A single feed shows everything happening across your tracked bills and your team — new bills, status changes, comments, votes, and position changes — so members can stay on top of the conversation without digging through individual bill pages.
 
-Bills with a priority get a card for every change, and a bill with no priority gets one for any day the team comments, votes, or takes a position on it. Legislative activity on the rest of your analyzed bills gets one row a day instead: "Updates on 9 bills with no priority," followed by the two most relevant bills as chips and a count of the others. Companion bills count as one entry, and their movement shows when any of them is an analyzed match at or above your minimum relevance, even if the one that moved isn't. Open the row to see every bill that moved, most relevant first, with that day's changes. Admins can set a priority from the row, which gives the bill a card of its own from then on. On a day when only one of those bills moved, it shows as a regular card, with "Set priority" at the top right for admins. The row never lights the Feed dot and never goes in the email digest.
+Prioritized bills (and any bill your team comments, votes, or takes a position on) get their own cards. Legislative movement on the rest of your analyzed bills rolls up into a single expandable daily row (*"Updates on N bills with no priority"*), ranked by relevance, so routine movement never crowds out your top bills or floods email digests. Admins can assign a priority right from the row.
 
 ## Searchable bills page
 

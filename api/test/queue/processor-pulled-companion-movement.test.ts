@@ -89,6 +89,16 @@ describe('processCentralNotification: a stub delivery of a pulled companion', ()
       .toEqual({ status: 'Engrossed', lastAction: VOTE.description, providerUpdatedAt: '2026-06-03T00:00:00Z' })
   })
 
+  it('writes summary-level movement with no chamber, so the feed reads "Action: ...", though the stub\'s action names one', async () => {
+    serve(PULLED, 'HB 200')
+    await stub(PULLED)
+
+    const [written] = await eventsOf('b-pulled')
+    const action = JSON.parse(written.metadata).changes.find((c: { changeType: string }) => c.changeType === 'action_added')
+    expect(action).toMatchObject({ newValue: VOTE.description })
+    expect(action).not.toHaveProperty('chamber')
+  })
+
   it('shows the movement on GET /feed as the group\'s lone card when it is the day\'s only entry', async () => {
     serve(PULLED, 'HB 200')
     await stub(PULLED)
@@ -176,6 +186,20 @@ describe('processCentralNotification: a stub delivery of a pulled companion', ()
     expect(written.map((e) => e.type)).toEqual(['bill_updated'])
     expect(JSON.parse(written[0].metadata)).toEqual({ changes })
     expect(await rows()).toHaveLength(1)
+  })
+
+  // A cutover's first pass moves a tracked bill's untracked companion to a new provider's status
+  // labels. Central sends it no stub (#1083), only its first ingest's quiet delivery: a full one
+  // with no change records. Neither the new status nor the new action is written as an update.
+  it('writes no event for the quiet delivery of a companion a cutover moved to another status label, and keeps its group', async () => {
+    serve(PULLED, 'HB 200', { status: 'Passed House' })
+    await processCentralNotification({ tenantId: 'ri', billId: PULLED, matchType: null } as never, testEnv as never, db())
+
+    expect(await eventsOf('b-pulled')).toHaveLength(0)
+    expect(await rows()).toHaveLength(0)
+    const stored = await db().select({ id: bills.id, status: bills.status, groupKey: bills.groupKey }).from(bills).all()
+    expect(stored.find(b => b.id === 'b-pulled')?.status).toBe('Passed House')
+    expect(stored.map(b => b.groupKey)).toEqual(['a-tracked', 'a-tracked'])
   })
 
   // Two copies of one stub can be processed at once (a redelivery racing the

@@ -362,7 +362,9 @@ tenantsRoutes.post('/seed-session/:tenantId', async (c) => {
     })
   }
 
-  // Keyword-matching bills → ingestor with skipFetch (downloads text to R2, then notifies tenant)
+  // Keyword-matching bills → ingestor with skipFetch (downloads text to R2, then notifies tenant). A moved bill
+  // whose first ingest hasn't run takes that ingest instead, which fetches it from its new provider (a snapshot
+  // provider's, so no metered call) and notifies the same way.
   // Sequential sends to avoid queue rate limits. A seed's matches are bulk, so
   // they stay out of the instance's feed and digest (MatchProvenance).
   const seedGroups = await groupByIngestQueue(keywordMatchIds, c.env, db)
@@ -409,7 +411,8 @@ tenantsRoutes.post('/seed-session/:tenantId', async (c) => {
 })
 
 // Re-download HTML/PDF texts to R2 for bills that lost their r2_key.
-// Uses skipFetch=true (zero LegiScan API calls). forceMetadata=false so
+// Uses skipFetch=true (zero LegiScan API calls, except that a moved bill awaiting its first ingest from its new
+// provider runs that ingest instead, which reads the provider's stored record). forceMetadata=false so
 // DEMO_MODE tenants drop the notification and don't re-run AI.
 // Only downloads text for keyword-matching bills — consistent with normal ingest.
 //
@@ -611,7 +614,10 @@ tenantsRoutes.post('/fetch-bills/:tenantId', guardCallerTenantParam(), async (c)
 
   // A held LegiScan bill that is behind is fetched within the untracked-bill budget. Each claim is stamped as it's queued.
   const refreshed = await refreshRequestedBills(db, c.env.INGESTOR_QUEUE, due.filter(billId => held.has(billId) && behindMetered.has(billId)))
-  if (refreshed.size > 0) await db.update(schema.bills).set({ textsRequestedAt: now }).where(inArray(schema.bills.billId, [...refreshed]))
+  const refreshedIds = [...refreshed]
+  for (let i = 0; i < refreshedIds.length; i += 90) {
+    await db.update(schema.bills).set({ textsRequestedAt: now }).where(inArray(schema.bills.billId, refreshedIds.slice(i, i + 90)))
+  }
   const skipFetch = (billId: number) => held.has(billId) && !behindUnmetered.has(billId)
 
   // Each batch is stamped only once its send succeeds, so a queue outage blocks no bill from the next ask.
@@ -679,7 +685,7 @@ tenantsRoutes.get('/:tenantId/upcoming-hearings', guardCallerTenantParam(), asyn
   // bills" → return nothing, rather than silently widening to all linked bills.
   if (scopeRaw !== undefined && billIds.length === 0) return c.json([])
   const scopeClause = billIds.length > 0
-    ? ` AND bc.bill_id IN (${billIds.map(() => '?').join(',')})`
+    ? ' AND bc.bill_id IN (SELECT value FROM json_each(?))'  // one bound JSON array: D1 binds at most 100 parameters
     : ''
 
   const today = new Date().toISOString().slice(0, 10)
@@ -706,7 +712,7 @@ tenantsRoutes.get('/:tenantId/upcoming-hearings', guardCallerTenantParam(), asyn
     LEFT JOIN sessions s ON s.session_id = b.session_id
     WHERE bc.date >= ? AND bc.date <= ? AND bc.cancelled_at IS NULL${scopeClause}
     ORDER BY bc.date ASC, COALESCE(bc.time, '99:99:99') ASC
-  `).bind(tenantId, today, end, ...billIds).all<{ typeId: number | null; provider: string } & Record<string, unknown>>()
+  `).bind(tenantId, today, end, ...(billIds.length > 0 ? [JSON.stringify(billIds)] : [])).all<{ typeId: number | null; provider: string } & Record<string, unknown>>()
 
   // Each entry's kind, from the vocabulary of the provider that wrote its bill.
   return c.json((rows.results ?? []).map(({ typeId, provider, ...row }) => ({
@@ -815,10 +821,11 @@ tenantsRoutes.post('/reprocess/:tenantId', guardCallerTenantParam(), async (c) =
     // Only bills actually linked to this tenant — ignore unknown/cross-tenant ids.
     const requested = body.billIds!
     rows = []
-    for (let i = 0; i < requested.length; i += 100) {
+    // D1 binds at most 100 parameters per statement and the tenant id takes one, so 90 ids a chunk.
+    for (let i = 0; i < requested.length; i += 90) {
       const owned = await db.select({ billId: schema.billTenants.billId })
         .from(schema.billTenants)
-        .where(and(eq(schema.billTenants.tenantId, tenantId), inArray(schema.billTenants.billId, requested.slice(i, i + 100))))
+        .where(and(eq(schema.billTenants.tenantId, tenantId), inArray(schema.billTenants.billId, requested.slice(i, i + 90))))
         .all()
       rows.push(...owned)
     }

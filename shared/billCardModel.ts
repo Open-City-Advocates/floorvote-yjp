@@ -1,6 +1,6 @@
 import { color, fontSize, fontWeight } from './tokens'
 import { PRIORITY_COLORS, POSITION_FEED_ICON } from './billChipColors'
-import { COMMENT_PREVIEW_MAX, formatBillUpdateDetail, stripHtml, type ChangeRecord, type FeedEvent, type GroupedBill, type GroupedBillEvents } from './feedUtils'
+import { COMMENT_PREVIEW_MAX, formatBillUpdateDetail, type ChangeRecord, type FeedEvent, type GroupedBill, type GroupedBillEvents } from './feedUtils'
 import { formatHearingTime } from './hearingTime'
 import { billDisplayTitle } from './billTitle'
 
@@ -51,6 +51,8 @@ export type BillCardRow = {
   key: string; iconName: string; iconColor: string; iconFill: 0 | 1
   text: string; bg: string; hash: string; createdAt: string; showTime: boolean
   userId: string
+  /** A change from the legislature (an action, status change, hearing, new text), not from a member. */
+  legislative?: true
   /** When true, render a priority square instead of a glyph (priority_set events). */
   square?: boolean
   /** With `square`: draw it empty, outlined in `iconColor` (a cleared priority). */
@@ -129,7 +131,10 @@ export function userDetailLine(event: FeedEvent): string {
       // in the DB hard-cut at exactly COMMENT_PREVIEW_MAX with no marker, so the
       // comment reads as if it just stopped mid-word. Anything at the cap was
       // almost certainly cut — mark it here so old digests read right too.
-      const preview = stripHtml(stored)
+      // The stored preview is already plain text (stripHtml ran at the write site),
+      // so it is not stripped again: a comment that says "<b>" is stored as that
+      // text, and a second pass would read it as a tag and drop it.
+      const preview = stored
       const cut = !preview.endsWith('…') && stored.length >= COMMENT_PREVIEW_MAX
       return `${userName}: "${preview}${cut ? '…' : ''}"`
     }
@@ -159,14 +164,14 @@ export function buildBillCardModel(group: GroupedBillEvents): BillCardModel {
           key: `${event.id}-change-${idx}`, iconName: CHANGE_ICONS[change.changeType] ?? 'change_history',
           iconColor: color.textSecondary, iconFill: 0, text: formatBillUpdateDetail(change),
           bg: SUMMARY_BG, hash: changeRowHash(change), createdAt: event.createdAt, showTime: true,
-          userId: event.userId, ...ofBill,
+          userId: event.userId, legislative: true, ...ofBill,
         })
       })
     } else if (HEARING_TYPES.has(event.type)) {
       rows.push({
         key: event.id, iconName: 'gavel', iconColor: color.billBadgeNavy, iconFill: 0,
         text: hearingLine(event), bg: SUMMARY_BG, hash: '#section-hearings',
-        createdAt: event.createdAt, showTime: true, userId: event.userId, ...ofBill,
+        createdAt: event.createdAt, showTime: true, userId: event.userId, legislative: true, ...ofBill,
       })
     } else if (event.type === 'bill_matched') {
       // Passive, system-generated: a new keyword match became fully analyzed. Handled

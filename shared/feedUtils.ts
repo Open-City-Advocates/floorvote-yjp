@@ -1,3 +1,5 @@
+import { chamberLabel } from './chamberLabel'
+import { decodeEntities } from './decodeEntities'
 import { dbTsToEpoch, dbTsToLocalDay } from './time'
 
 export type FeedEvent = {
@@ -154,8 +156,21 @@ export function groupEventsByBillAndDay(events: FeedEvent[]): GroupedBillEvents[
   )
 }
 
+/**
+ * Comment HTML as one line of plain text, for previews (the Feed's and the
+ * digest's, and the notification and profile excerpts): every tag becomes a
+ * space, so paragraphs, line breaks, list items, and mention chips stay apart;
+ * entities are decoded; and every whitespace run (newlines, tabs, &nbsp;)
+ * becomes one space, with the ends trimmed. The result is text, not HTML:
+ * whatever shows it must escape it (the digest does, React does).
+ */
+// Tags that end a line of text, so they leave a space behind; inline tags (a,
+// strong, em, a mention's span) leave nothing, or "the report</a>." would read
+// "the report ." and "<strong>Fl</strong>oor" would split the word.
+const BREAKING_TAG = /<\/?(?:p|div|br|li|ul|ol|blockquote|h[1-6]|tr|td|th|table|pre|hr)\b[^>]*>?/gi
+
 export function stripHtml(s: string): string {
-  return s.replace(/<[^>]*>?/g, ' ').replace(/\s+/g, ' ').trim()
+  return decodeEntities(s.replace(BREAKING_TAG, ' ').replace(/<[^>]*>?/g, '')).replace(/\s+/g, ' ').trim()
 }
 
 // Characters of a comment kept in a comment_added event's `preview` metadata.
@@ -175,6 +190,8 @@ export type ChangeRecord = {
   oldValue: string | null
   newValue: string | null
   detail: string | null
+  /** Chamber an `action_added` change happened in, as the provider's code; missing on older records and summary-level movement. */
+  chamber?: string | null
 }
 
 // Provider-sourced events with no human action behind them. A day-group of a
@@ -224,7 +241,8 @@ export function formatBillUpdateDetail(record: ChangeRecord): string {
     case 'status_change':
       return `Status: ${record.oldValue ?? '?'} → ${record.newValue ?? '?'}`
     case 'action_added':
-      return record.newValue ? `Action: ${record.newValue}` : 'New action'
+      if (!record.newValue) return 'New action'
+      return record.chamber ? `${chamberLabel(record.chamber)} action: ${record.newValue}` : `Action: ${record.newValue}`
     case 'text_added':
       return record.detail ? `New text: ${record.detail}` : 'New text version'
     case 'amendment_added':

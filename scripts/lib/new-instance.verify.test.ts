@@ -104,7 +104,7 @@ const DEAD_REPORT_URL = 'http://127.0.0.1:9/api/install-event'
 
 function provisionArgs(extraArgs: string[]): string[] {
   return [
-    'scripts/new-instance.sh', '--slug', 'ri', '--states', 'RI', '--name', 'Rhode Island Clerks',
+    'scripts/new-instance.sh', '--slug', 'ri', '--states', 'RI', '--name', 'Lakeshore Clerks',
     '--admin-email', 'clerk@example.org', '--admin-name', 'Jane Doe',
     '--admin-secret', 'cli-secret', '--app-url', central.url, ...extraArgs,
   ]
@@ -239,7 +239,7 @@ describe('new-instance.sh, attachments bucket', () => {
 const reportUrl = () => `${installEvent.url}/api/install-event`
 const YES: Env = { FLOORVOTE_INSTALL_PING: 'yes' }
 const CHECKOUT_DATE = '2024-03-05'
-const tenantsDoc = path.join(repoRoot, 'docs/content/self-hosting/tenants.md')
+const tenantsDoc = path.join(repoRoot, 'docs/content/setup/tenants.md')
 
 /** A work repo, deployed-build set on the fake central so verification passes. */
 function freshWork(opts: { commitDate?: string; bound?: boolean } = {}): string {

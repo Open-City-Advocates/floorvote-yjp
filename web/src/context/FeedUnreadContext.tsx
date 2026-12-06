@@ -1,7 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { apiFetch } from '../lib/api'
 import { useAuth } from '../hooks/useAuth'
-import { feedTsToEpoch } from '../lib/time'
+import { displayNowIso, feedTsToEpoch, isDatedDemo } from '../lib/time'
+import { useDemo } from './DemoContext'
+import { markFeedSeenAt, readFeedSeenAt } from '../lib/demoReadState'
 
 type FeedPollResponse = { latestEventAt: string | null; lastSeenFeed: string | null }
 
@@ -27,6 +29,11 @@ const FeedUnreadContext = createContext<FeedUnreadState>({
 
 export function FeedUnreadProvider({ children }: { children: ReactNode }) {
   const { user, setLastSeenFeed: setAuthLastSeenFeed } = useAuth()
+  const { demoMode, demoResetAt, settled: demoSettled } = useDemo()
+  // On a demo the seen marker lives in this browser, not on the shared demo-user
+  // row (see lib/demoReadState.ts). A ref so the [user]-scoped poll closure sees it.
+  const perBrowserRef = useRef(false)
+  perBrowserRef.current = demoSettled && demoMode
   const [latestEventAt, setLatestEventAt] = useState<string | null>(null)
   const [lastSeenFeed, setLastSeenFeed] = useState<string | null>(null)
   // Mirrors lastSeenFeed so the [user]-scoped poll closure can compare against
@@ -48,17 +55,31 @@ export function FeedUnreadProvider({ children }: { children: ReactNode }) {
     setLastSeenFeed(ts)
   }
 
-  // Seed lastSeenFeed from user once auth resolves.
+  // Seed lastSeenFeed from user as soon as auth resolves, so the nav dot works
+  // without waiting on anything else.
+  const seededRef = useRef(false)
+  useEffect(() => {
+    if (user && !seededRef.current) {
+      seededRef.current = true
+      applyLastSeen(user.lastSeenFeed)
+    }
+  }, [user])
+
+  // Mark the baseline ready once /config has answered. Until then we cannot tell a
+  // demo (the marker is this browser's own) from a real instance (the server's),
+  // and Feed marks seen the moment this flips, so it must not flip early.
   // Note: React runs child effects before parent effects. Feed.tsx (a child) would
   // snapshot seenAtRef before this effect runs if it used a plain mount effect.
   // The `initialized` flag lets Feed.tsx wait for this effect to complete first.
   useEffect(() => {
-    if (user && !initializedRef.current) {
-      initializedRef.current = true
-      applyLastSeen(user.lastSeenFeed)
-      setInitialized(true)
+    if (!user || !demoSettled || initializedRef.current) return
+    initializedRef.current = true
+    if (demoMode) {
+      const own = readFeedSeenAt(demoResetAt)
+      if (own !== null) applyLastSeen(own)
     }
-  }, [user])
+    setInitialized(true)
+  }, [user, demoSettled, demoMode, demoResetAt])
 
   // Poll for latestEventAt every 20s when logged in
   useEffect(() => {
@@ -76,7 +97,8 @@ export function FeedUnreadProvider({ children }: { children: ReactNode }) {
         // hasn't round-tripped (and absorbs client/server clock skew).
         const serverSeen = data.lastSeenFeed
         const localSeen = lastSeenFeedRef.current
-        if (serverSeen != null && (localSeen === null || feedTsToEpoch(serverSeen) > feedTsToEpoch(localSeen))) {
+        // On a demo the shared row says nothing about this browser.
+        if (!perBrowserRef.current && serverSeen != null && (localSeen === null || feedTsToEpoch(serverSeen) > feedTsToEpoch(localSeen))) {
           applyLastSeen(serverSeen)
           setAuthLastSeenFeedRef.current(serverSeen)
         }
@@ -116,12 +138,31 @@ export function FeedUnreadProvider({ children }: { children: ReactNode }) {
   async function markSeen(): Promise<string | null> {
     const snapshot = lastSeenFeed
     if (visitSeenAt === undefined) setVisitSeenAt(lastSeenFeed)
-    try {
-      await apiFetch('/feed/seen', { method: 'POST' })
-    } catch {
-      // best-effort; don't block the UI
+    // The demo's now on a dated demo, as the server stores it (lib/time.ts).
+    // On a dated demo the server's now is never earlier than the newest seeded row, which can be later in
+    // the day than the visitor's clock; the page's copy matches it, or the dot would relight.
+    // The first Feed visit marks seen before the 20s poll has landed, so ask for the newest event once.
+    let newest = latestEventAt
+    if (perBrowserRef.current && isDatedDemo() && newest === null) {
+      try {
+        newest = (await apiFetch<FeedPollResponse>('/feed?page=1&limit=1')).latestEventAt
+      } catch {
+        // best-effort; the clock alone is still a usable marker
+      }
     }
-    const now = new Date().toISOString()
+    const clock = displayNowIso()
+    const now = isDatedDemo() && newest !== null && feedTsToEpoch(newest) > feedTsToEpoch(clock) ? newest : clock
+    if (perBrowserRef.current) {
+      // Skip the request: it would only write the shared demo-user row. The marker
+      // carries the demo's clock, so it compares with the feed's dated rows.
+      markFeedSeenAt(now, demoResetAt)
+    } else {
+      try {
+        await apiFetch('/feed/seen', { method: 'POST' })
+      } catch {
+        // best-effort; don't block the UI
+      }
+    }
     applyLastSeen(now)
     // Also advance the auth-level baseline so a provider remount (AppLayout is
     // re-instantiated per route) re-seeds from this value instead of the stale

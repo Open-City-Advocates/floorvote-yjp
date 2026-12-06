@@ -5,9 +5,10 @@
  * truly needs another helper, export it from here instead of reaching past.
  */
 export type * from './types'
-export { LEGISCAN_ATTRIBUTION } from '../../../shared/dataAttribution'
+export { GOVINFO_ATTRIBUTION, LEGISCAN_ATTRIBUTION } from '../../../shared/dataAttribution'
 export { httpUrl } from '../../../shared/httpUrl'
 export { errorText } from '../../../shared/errorText'
+export { anyMarkPattern, markSelector, renderMark, type MarkName } from '../../../shared/renderMarks'
 export { rateLimitedFetch } from '../lib/rateLimitedFetch'
 export { sha256Hex } from '../lib/sha256'
 export { htmlToText } from '../lib/htmlToText'

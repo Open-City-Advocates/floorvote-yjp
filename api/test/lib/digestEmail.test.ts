@@ -1,4 +1,9 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, beforeEach } from 'vitest'
+import { and, eq } from 'drizzle-orm'
+import { env } from 'cloudflare:test'
+import { clearDb, appFetch, stubFetch, seedUser, seedSession, seedBill } from '../helpers'
+import { getDb } from '../../src/db/client'
+import { feedEvents } from '../../src/db/schema'
 import { renderDigestEmail } from '../../src/lib/digestEmail'
 import { renderSampleEmail } from '../../src/lib/sampleEmails'
 import { PRIORITY_COLORS } from '../../../web/src/lib/chipStyles'
@@ -19,7 +24,7 @@ const ev = (over: any = {}) => ({
 
 describe('renderDigestEmail', () => {
   it('renders the wordmark, bill number, and change label', () => {
-    const html = renderDigestEmail({ events: [ev()], assocName: 'RI Clerks', appUrl: 'https://staging.example.com' })
+    const html = renderDigestEmail({ events: [ev()], assocName: 'Lakeshore Clerks', appUrl: 'https://staging.example.com' })
     expect(html).toContain('/email-icons/wordmark.png')  // wordmark lockup image (was live-text spans)
     expect(html).toContain('alt="FloorVote"')
     expect(html).toContain('H 5174')
@@ -99,6 +104,12 @@ describe('renderDigestEmail', () => {
     expect(html).toContain(`Will: &quot;${preview}&quot;`)
     expect(html).not.toContain('……')
   })
+  it('keeps typed script text escaped in a comment row', () => {
+    // Typed "<script>" is stored as &lt;script&gt; in the comment, so its preview is decoded text.
+    const html = renderDigestEmail({ events: [ev({ type: 'comment_added', metadata: JSON.stringify({ preview: '<script>alert(1)</script>' }) })], assocName: 'X', appUrl: 'https://x' })
+    expect(html).not.toContain('<script')
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+  })
   it('points the manage-settings footer link at the email-digest setting anchor', () => {
     const html = renderDigestEmail({ events: [ev()], assocName: 'X', appUrl: 'https://x' })
     expect(html).toContain('/notifications#setting-email-digest')
@@ -172,6 +183,39 @@ describe('renderDigestEmail', () => {
     expect(html).toContain(model.rows[0].text)
   })
 
+  describe('action lines name the chamber', () => {
+    const act = (over: any, chamber?: string, newValue = 'Read first time') => ev({
+      metadata: JSON.stringify({ changes: [{ changeType: 'action_added', oldValue: null, newValue, detail: '2026-06-02', ...(chamber ? { chamber } : {}) }] }), ...over,
+    })
+    const feedLineFor = (event: ReturnType<typeof ev>) => {
+      const group = {
+        key: event.billId, billId: event.billId, billNumber: event.billNumber, billTitle: event.billTitle,
+        billSessionSlug: null, billState: event.billState, billSummary: null, billPriority: 'high', billMatchType: null, date: '',
+        events: [{ id: 'x', type: 'bill_updated', billId: event.billId, billNumber: event.billNumber, billSessionSlug: null, billState: event.billState,
+          billTitle: event.billTitle, billSummary: null, billPriority: 'high', billMatchType: null, userName: '', userTitle: null,
+          metadata: JSON.parse(event.metadata), createdAt: event.createdAt }],
+      } as unknown as GroupedBillEvents
+      return buildBillCardModel(group).rows[0].text
+    }
+
+    it.each([['S', 'Senate'], ['H', 'House'], ['A', 'Assembly'], ['lower', 'House']])('renders "%s" as "%s action: ..."', (code, name) => {
+      const html = renderDigestEmail({ events: [act({}, code)], assocName: 'X', appUrl: 'https://x' })
+      expect(html).toContain(`${name} action: Read first time`)
+      expect(html).not.toContain('>Action: Read first time')
+    })
+
+    it('keeps "Action:" for a record with no chamber', () => {
+      const html = renderDigestEmail({ events: [act({})], assocName: 'X', appUrl: 'https://x' })
+      expect(html).toContain('Action: Read first time')
+    })
+
+    it('shows the digest line the feed shows, for each of several events in different chambers', () => {
+      const events = [act({ billNumber: 'AB 12', billId: 'b1' }, 'A'), act({ billNumber: 'SB 12', billId: 'b2' }, 'S'), act({ billNumber: 'HB 9', billId: 'b3' })]
+      const html = renderDigestEmail({ events, assocName: 'X', appUrl: 'https://x' })
+      for (const e of events) expect(html).toContain(feedLineFor(e))
+    })
+  })
+
   it('matches the sample digest snapshot, covering a cut list, a cut prose summary, and whole short ones', () => {
     // Fixed period so the date-range header is deterministic (otherwise it
     // falls back to Date.now() and the snapshot drifts daily).
@@ -187,22 +231,22 @@ describe('renderDigestEmail — summary line follows the window the digest cover
   }
 
   it('daily cadence: a one-day window says "in the last day"', () => {
-    expect(signal('2026-06-09T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 priority bill was updated in the last day')
+    expect(signal('2026-06-09T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 prioritized bill was updated in the last day')
   })
   it('weekly cadence: a seven-day window says "in the last week"', () => {
-    expect(signal('2026-06-03T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 priority bill was updated in the last week')
+    expect(signal('2026-06-03T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 prioritized bill was updated in the last week')
   })
   it('a daily digest that skipped runs describes the real window', () => {
-    expect(signal('2026-06-07T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 priority bill was updated in the last 3 days')
+    expect(signal('2026-06-07T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 prioritized bill was updated in the last 3 days')
   })
   it('a weekly digest that skipped a run describes the real window', () => {
-    expect(signal('2026-05-27T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 priority bill was updated in the last 14 days')
+    expect(signal('2026-05-27T11:00:00Z', '2026-06-10T11:00:00Z')).toBe('1 prioritized bill was updated in the last 14 days')
   })
   it('reads the database timestamp format the digest job passes, as UTC', () => {
-    expect(signal('2026-06-09 11:00:00', '2026-06-10 11:00:00')).toBe('1 priority bill was updated in the last day')
+    expect(signal('2026-06-09 11:00:00', '2026-06-10 11:00:00')).toBe('1 prioritized bill was updated in the last day')
   })
   it('with no window supplied, covers the default 24 hours: "in the last day"', () => {
-    expect(signal()).toBe('1 priority bill was updated in the last day')
+    expect(signal()).toBe('1 prioritized bill was updated in the last day')
   })
 })
 
@@ -410,5 +454,47 @@ describe('renderDigestEmail: the new-match card and its amber pill', () => {
   it('shows the pill in the sample digest an admin previews', () => {
     const html = renderSampleEmail('digest', 'https://x').html
     expect(pillLinks(html)).toHaveLength(3)
+  })
+})
+
+// Starts from what the comment editor actually sends (entity-escaped HTML, one
+// <p> per paragraph), posts it through the create route, and renders the digest
+// from the comment_added event that route stored. That is the whole path a
+// comment takes to the digest, so a lossy step anywhere in it shows up here.
+describe('renderDigestEmail with a comment posted from the editor', () => {
+  let token: string
+  let billId: string
+
+  beforeEach(async () => {
+    stubFetch() // mention and reply emails go out through fetch
+    await clearDb()
+    token = await seedSession(await seedUser())
+    billId = await seedBill()
+  })
+
+  async function digestForComment(editorHtml: string): Promise<string> {
+    const res = await appFetch(`http://localhost/api/bills/${billId}/comments`, {
+      method: 'POST',
+      headers: { Cookie: `session=${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: editorHtml }),
+    })
+    expect(res.status).toBe(201)
+    const event = await getDb(env.DB).select().from(feedEvents)
+      .where(and(eq(feedEvents.type, 'comment_added'), eq(feedEvents.billId, billId))).get()
+    return renderDigestEmail({ events: [ev({ type: 'comment_added', metadata: event!.metadata })], assocName: 'X', appUrl: 'https://x' })
+  }
+
+  it('shows a space between paragraphs and each entity escaped once', async () => {
+    const html = await digestForComment('<p>First point.</p><p>Second point &amp; more.</p>')
+    expect(html).toContain('Will: &quot;First point. Second point &amp; more.&quot;')
+    expect(html).not.toContain('&amp;amp;')
+    expect(html).not.toContain('point.Second')
+  })
+
+  it('shows typed angle brackets and a non-breaking space as text', async () => {
+    const html = await digestForComment('<p>R&amp;D&nbsp;5 &lt; 6</p>')
+    expect(html).toContain('Will: &quot;R&amp;D 5 &lt; 6&quot;')
+    expect(html).not.toContain('&amp;lt;')
+    expect(html).not.toContain('&amp;nbsp;')
   })
 })

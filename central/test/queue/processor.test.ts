@@ -28,6 +28,7 @@ import { app } from '../../src/index'
 import { clearDb } from '../helpers/migrations'
 import { tenantQueueBindingName } from '../../src/lib/tenantQueue'
 import ilTooLargeRaw from '../fixtures/il/too-large-to-display.html?raw'
+import govinfoBillXml from '../fixtures/govinfo/text/bill.xml?raw'
 
 beforeEach(async () => {
   await clearDb()
@@ -936,6 +937,127 @@ describe('forceTextRefetch', () => {
   })
 })
 
+// #1046: the missing-texts sweep queues a bill with the doc ids it picked, so
+// a sibling text whose earlier download failed isn't tried (and its provider
+// fallback paid for) again.
+describe('skipFetch with docIds', () => {
+  const FAILING = 'https://example.test/failing'
+  const doc = (docId: number, extra: Record<string, unknown> = {}) => ({
+    docId, billId: 9001, date: '2026-04-23', type: 'Introduced', typeId: 1,
+    mime: 'text/html', mimeId: 1, url: 'u', stateLink: `${FAILING}/${docId}`, ...extra,
+  })
+
+  beforeEach(() => {
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue(new Response('gone', { status: 404 }))
+    vi.mocked(legiscan.getBillText).mockReset()
+    vi.mocked(legiscan.getBillText).mockRejectedValue(new Error('provider copy unavailable'))
+  })
+
+  async function seedFailedAndNew(db: ReturnType<typeof drizzle>) {
+    await db.insert(schema.billTexts).values([
+      doc(4001, { fetchAttemptedAt: '2026-10-01 00:00:00', fetchError: 'state_link HTTP 404' }),
+      doc(4002),
+    ])
+  }
+
+  const fallbackDocs = () => vi.mocked(legiscan.getBillText).mock.calls.map(c => c[0])
+  const fetchedLinks = () => fetchMock.mock.calls.map(c => String(c[0]))
+
+  it('downloads only the texts the message names, leaving a failed sibling alone', async () => {
+    const db = drizzle(env.DB, { schema })
+    await seedFailedAndNew(db)
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, docIds: [4002] }), makeEnv(), db)
+
+    expect(fetchedLinks()).toEqual([`${FAILING}/4002`])
+    expect(fallbackDocs(), 'the failed sibling must not cost a provider call').toEqual([4002])
+  })
+
+  it('still downloads every text with no r2_key when the message has no docIds', async () => {
+    const db = drizzle(env.DB, { schema })
+    await seedFailedAndNew(db)
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true }), makeEnv(), db)
+
+    expect(fetchedLinks().sort()).toEqual([`${FAILING}/4001`, `${FAILING}/4002`])
+    expect(fallbackDocs().sort()).toEqual([4001, 4002])
+  })
+
+  it('does not re-download a named text that already has an r2_key', async () => {
+    const db = drizzle(env.DB, { schema })
+    await db.insert(schema.billTexts).values([
+      doc(4001, { r2Key: 'bills/legiscan-9001/texts/4001.html' }),
+      doc(4002),
+    ])
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, docIds: [4001, 4002] }), makeEnv(), db)
+
+    expect(fetchedLinks()).toEqual([`${FAILING}/4002`])
+    expect(fallbackDocs()).toEqual([4002])
+  })
+
+  it('ignores a named doc id that belongs to another bill', async () => {
+    const db = drizzle(env.DB, { schema })
+    await db.insert(schema.billTexts).values([doc(4002), doc(4003, { billId: 9002 })])
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, docIds: [4002, 4003] }), makeEnv(), db)
+
+    expect(fetchedLinks()).toEqual([`${FAILING}/4002`])
+    expect(fallbackDocs(), 'the other bill\'s doc must not cost a provider call').toEqual([4002])
+  })
+
+  it('downloads nothing for an empty docIds list', async () => {
+    const db = drizzle(env.DB, { schema })
+    await seedFailedAndNew(db)
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, docIds: [] }), makeEnv(), db)
+
+    expect(fetchedLinks()).toEqual([])
+  })
+
+  // A bill a cutover moved holds the previous provider's texts until its first ingest (#1089). That ingest is
+  // the one that downloads, so a skipFetch message for it becomes the ingest (cron/cutover.test.ts). Texts that
+  // are the bill's own provider's are downloaded as always.
+  const moved = (over: Record<string, unknown>) => ({
+    billId: 9001, sessionId: 2154, state: 'WI', stateId: 50, billNumber: 'AB99', title: 'Moved bill',
+    changeHash: 'h', status: 1, provider: 'legiscan', ...over,
+  })
+
+  it('still downloads the texts of a bill an undo moved back to the provider that wrote them', async () => {
+    // After an undo a never-ingested bill has provider and carried_from both LegiScan: the texts are LegiScan's own.
+    const db = drizzle(env.DB, { schema })
+    await db.insert(schema.bills).values(moved({ carriedFrom: 'legiscan' }))
+    await seedFailedAndNew(db)
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, docIds: [4002] }), makeEnv(), db)
+
+    expect(fetchedLinks()).toEqual([`${FAILING}/4002`])
+  })
+
+  it('still downloads the texts of a bill whose first ingest wrote them and is waiting for a calendar', async () => {
+    const db = drizzle(env.DB, { schema })
+    await db.insert(schema.bills).values(moved({ provider: 'lims', carriedFrom: 'legiscan', carriedWaits: 1 }))
+    await seedFailedAndNew(db)
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, docIds: [4002] }), makeEnv(), db)
+
+    expect(fetchedLinks()).toEqual([`${FAILING}/4002`])
+  })
+
+  it('re-downloads a named text that has an r2_key when forceTextRefetch is set', async () => {
+    const db = drizzle(env.DB, { schema })
+    await db.insert(schema.billTexts).values([
+      doc(4001, { r2Key: 'bills/legiscan-9001/texts/4001.html' }),
+      doc(4002, { r2Key: 'bills/legiscan-9001/texts/4002.html' }),
+    ])
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceTextRefetch: true, docIds: [4001] }), makeEnv(), db)
+
+    expect(fetchedLinks()).toEqual([`${FAILING}/4001`])
+  })
+})
+
 // #364: the ingestor message's per-instance match provenance reaches each
 // instance on its notification, and only that instance's.
 describe('match provenance fan-out', () => {
@@ -1001,6 +1123,87 @@ describe('match provenance fan-out', () => {
   })
 })
 
+
+// A forced analysis is asked on behalf of an instance the bill matches (a
+// promotion, a bulk seed). The bill's other linked instances still get the
+// delivery, but not the force: on one the bill didn't match, a force runs the
+// model on a bill nobody there tracks, or, while the bill has no text yet,
+// records an attempt its AI heal retries to the cap and then reports as
+// stalled for good.
+describe('forced analysis fan-out', () => {
+  async function linkTenants(db: ReturnType<typeof drizzle>, links: Record<string, 'keyword' | 'manual' | null>) {
+    await db.insert(schema.sessions).values({
+      sessionId: 2154, state: 'WI', stateId: 50,
+      yearStart: 2025, yearEnd: 2026,
+      sessionName: '2025-2026 Regular', sessionTitle: '2025-2026 Regular', sessionTag: '',
+      prefile: 0, sineDie: 0, prior: 0, special: 0,
+    })
+    const queues: Record<string, { send: ReturnType<typeof vi.fn>; sendBatch: ReturnType<typeof vi.fn> }> = {}
+    const bindings: Record<string, unknown> = {}
+    for (const [tenantId, matchType] of Object.entries(links)) {
+      await db.insert(schema.tenants).values({ tenantId, name: tenantId, stateCoverage: '["WI"]', active: true })
+      await db.insert(schema.billTenants).values({ billId: 9001, tenantId, matchType })
+      queues[tenantId] = { send: vi.fn().mockResolvedValue(undefined), sendBatch: vi.fn() }
+      bindings[tenantQueueBindingName(tenantId)] = queues[tenantId]
+    }
+    return { e: { ...makeEnv(), ...bindings }, queues }
+  }
+  const sentTo = (q: { send: ReturnType<typeof vi.fn> }) => q.send.mock.calls[0][0]
+
+  it('forces the analysis only where the bill matches, on the skip-fetch path', async () => {
+    const db = drizzle(env.DB, { schema })
+    const { e, queues } = await linkTenants(db, { 'prov-a': 'manual', 'prov-b': null, 'prov-c': 'keyword' })
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceAI: true }), e, db)
+
+    expect(sentTo(queues['prov-a']).forceAI).toBe(true)
+    expect(sentTo(queues['prov-b']).forceAI).toBe(false)
+    expect(sentTo(queues['prov-c']).forceAI).toBe(true)
+  })
+
+  it('forces the analysis only where the bill matches, on the full ingest path', async () => {
+    const db = drizzle(env.DB, { schema })
+    const { e, queues } = await linkTenants(db, { 'prov-a': 'manual', 'prov-b': null })
+    vi.mocked(legiscan.getBill).mockResolvedValue(buildFixtureBill())
+
+    await processIngestorQueue(makeBatch(9001, { forceAI: true }), e, db)
+
+    expect(sentTo(queues['prov-a']).forceAI).toBe(true)
+    expect(sentTo(queues['prov-b']).forceAI).toBe(false)
+  })
+
+  it('still delivers the bill, with its null match type, to the instance it did not match', async () => {
+    const db = drizzle(env.DB, { schema })
+    const { e, queues } = await linkTenants(db, { 'prov-a': 'manual', 'prov-b': null })
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceAI: true }), e, db)
+
+    expect(queues['prov-b'].send).toHaveBeenCalledTimes(1)
+    expect(sentTo(queues['prov-b']).matchType).toBeNull()
+    expect(sentTo(queues['prov-b']).billId).toBe(sentTo(queues['prov-a']).billId)
+  })
+
+  it('keeps a metadata force for every linked instance', async () => {
+    const db = drizzle(env.DB, { schema })
+    const { e, queues } = await linkTenants(db, { 'prov-a': 'keyword', 'prov-b': null })
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceMetadata: true, forceAI: true }), e, db)
+
+    expect(sentTo(queues['prov-a']).forceMetadata).toBe(true)
+    expect(sentTo(queues['prov-b']).forceMetadata).toBe(true)
+    expect(sentTo(queues['prov-b']).forceAI).toBe(false)
+  })
+
+  it('forces nothing when the message asks for no force', async () => {
+    const db = drizzle(env.DB, { schema })
+    const { e, queues } = await linkTenants(db, { 'prov-a': 'keyword', 'prov-b': null })
+
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true }), e, db)
+
+    expect(sentTo(queues['prov-a']).forceAI).toBe(false)
+    expect(sentTo(queues['prov-b']).forceAI).toBe(false)
+  })
+})
 
 // A document whose provider hash changed under the same doc id (#603). The
 // hash is what instances compare a claim source's pin with, and an instance
@@ -1367,5 +1570,271 @@ describe('a sponsor record and the stored Bioguide id', () => {
       nickname: null, ballotpedia: null,
       bioJson: '{"social":{"biography":"https://example.test/bio"}}',
     })
+  })
+})
+
+// #1101: a GovInfo text version is stored as the HTML rendered from its XML, and as the PDF it links when there is
+// no XML, or the XML won't render without losing a word.
+describe('GovInfo texts: stored as rendered XML, with the PDF as the fallback', () => {
+  const PKG = 'BILLS-119hr9001ih'
+  const GOV = 'https://www.govinfo.gov/content/pkg'
+  const pdfLink = `${GOV}/${PKG}/pdf/${PKG}.pdf`
+  const xmlLink = `${GOV}/${PKG}/xml/${PKG}.xml`
+  const govText = {
+    doc_id: 5001, date: '2025-02-03', type: 'Introduced', type_id: 1,
+    mime: 'application/pdf', mime_id: 2, url: '', state_link: pdfLink, text_size: 0, text_hash: 'govinfo-hash',
+    alt_bill_text: 0, alt_mime: '', alt_mime_id: 0, alt_state_link: '', alt_text_size: 0, alt_text_hash: '',
+  }
+  const govBill = () => buildFixtureBill({ texts: [govText], votes: [], amendments: [], supplements: [], sasts: [] })
+  const ingestOpts = { forceMetadata: false, forceAI: false, interactive: false }
+  const row = (db: ReturnType<typeof drizzle>) => db.select().from(schema.billTexts).where(eq(schema.billTexts.docId, 5001)).get()
+  const asked = () => fetchMock.mock.calls.map(c => String(c[0]))
+
+  /** GovInfo answers a package it has no XML for with a 302 to its error page. */
+  const answers = (xml: Response | (() => Response)) => {
+    fetchMock.mockReset()
+    fetchMock.mockImplementation(async (url: unknown) => {
+      const u = String(url)
+      if (u === xmlLink) return typeof xml === 'function' ? xml() : xml
+      if (u === pdfLink) return new Response(REAL_PDF, { status: 200, headers: { 'content-type': 'application/pdf' } })
+      return new Response('unexpected', { status: 500 })
+    })
+  }
+  const xmlOk = () => new Response(govinfoBillXml, { status: 200, headers: { 'content-type': 'text/xml' } })
+  const noXml = () => new Response('', { status: 302, headers: { location: 'https://www.govinfo.gov/error' } })
+
+  it('stores the HTML rendered from the XML under an .html key, and never downloads the PDF', async () => {
+    const db = drizzle(env.DB, { schema })
+    answers(xmlOk)
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+
+    const r = await row(db)
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.html')
+    expect(r!.fetchError).toBeNull()
+    expect(asked()).toEqual([xmlLink])
+    const stored = await env.BILLS_BUCKET.get(r!.r2Key!)
+    const html = await stored!.text()
+    expect(html).toContain('<h1')
+    expect(html).toContain('fv-section')
+    expect(html).toContain('Ballot Drop Box Access Act')
+    expect(stored!.httpMetadata?.contentType).toMatch(/^text\/html/)
+  })
+
+  it('tells instances the text is HTML, so they read it as a document and not as a PDF', async () => {
+    const db = drizzle(env.DB, { schema })
+    answers(xmlOk)
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+
+    const r = await row(db)
+    expect(r!.mime).toBe('text/html')
+    expect(r!.mimeId).toBe(1)
+    expect(r!.stateLink, 'the link a reader can open stays the official PDF').toBe(pdfLink)
+  })
+
+  it('keeps the HTML type through the next sync of the same bill', async () => {
+    const db = drizzle(env.DB, { schema })
+    answers(xmlOk)
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+    fetchMock.mockClear()
+
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+
+    const r = await row(db)
+    expect(r!.mime, 'the provider still lists the PDF; the stored copy is HTML').toBe('text/html')
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.html')
+    expect(asked(), 'a stored text is not downloaded again').toEqual([])
+  })
+
+  it('stores the PDF when GovInfo has no XML for the version, and logs the fallback', async () => {
+    const db = drizzle(env.DB, { schema })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answers(noXml)
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+
+    const r = await row(db)
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.pdf')
+    expect(r!.mime).toBe('application/pdf')
+    expect(r!.fetchError, 'a fallback is not a failure').toBeNull()
+    expect(asked()).toEqual([xmlLink, pdfLink])
+    const logged = warn.mock.calls.map(c => c.join(' ')).join('\n')
+    expect(logged).toContain(PKG)
+    expect(logged).toMatch(/no XML|HTTP 302/)
+    warn.mockRestore()
+  })
+
+  it('stores the PDF when the XML is malformed, and logs why', async () => {
+    const db = drizzle(env.DB, { schema })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answers(() => new Response('<bill><legis-body><section>cut off', { status: 200 }))
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+
+    const r = await row(db)
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.pdf')
+    expect(r!.mime).toBe('application/pdf')
+    const logged = warn.mock.calls.map(c => c.join(' ')).join('\n')
+    expect(logged).toContain(PKG)
+    expect(logged).toMatch(/never closed|XML/i)
+    warn.mockRestore()
+  })
+
+  it('stores the PDF when the XML renders but fails the text-preservation check, and logs the check', async () => {
+    const db = drizzle(env.DB, { schema })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const render = await import('../../src/providers/govinfo/render')
+    const spy = vi.spyOn(render, 'checkTextPreserved').mockReturnValue('the rendered text is missing "shall report" after character 4,210')
+    answers(xmlOk)
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+    spy.mockRestore()
+
+    const r = await row(db)
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.pdf')
+    const logged = warn.mock.calls.map(c => c.join(' ')).join('\n')
+    expect(logged).toContain(PKG)
+    expect(logged).toContain('missing "shall report"')
+    warn.mockRestore()
+  })
+
+  it('stores the PDF when the XML request fails outright', async () => {
+    const db = drizzle(env.DB, { schema })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answers(() => new Response('down', { status: 404 }))
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+
+    expect((await row(db))!.r2Key).toBe('bills/legiscan-9001/texts/5001.pdf')
+    warn.mockRestore()
+  })
+
+  it('goes back to the PDF, and to the PDF type, when a forced refetch finds the XML gone', async () => {
+    const db = drizzle(env.DB, { schema })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answers(xmlOk)
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+    expect((await row(db))!.mime).toBe('text/html')
+
+    answers(noXml)
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceTextRefetch: true }), makeEnv(), db)
+
+    const r = await row(db)
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.pdf')
+    expect(r!.mime).toBe('application/pdf')
+    expect(r!.mimeId).toBe(2)
+    const stored = await env.BILLS_BUCKET.get(r!.r2Key!)
+    expect((await stored!.text()).startsWith('%PDF')).toBe(true)
+    warn.mockRestore()
+  })
+
+  it('turns a PDF already stored into HTML on a forced refetch, under a key of its own', async () => {
+    const db = drizzle(env.DB, { schema })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answers(noXml)
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+    expect((await row(db))!.r2Key).toMatch(/\.pdf$/)
+
+    answers(xmlOk)
+    await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceTextRefetch: true }), makeEnv(), db)
+
+    const r = await row(db)
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.html')
+    expect(r!.mime).toBe('text/html')
+    warn.mockRestore()
+  })
+
+  it('stores the PDF when GovInfo answers 200 with a well-formed page that is not a bill, and logs the root', async () => {
+    const db = drizzle(env.DB, { schema })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answers(() => new Response('<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Service unavailable, try again later.</p></body></html>', { status: 200, headers: { 'content-type': 'application/xhtml+xml' } }))
+    await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+
+    const r = await row(db)
+    expect(r!.r2Key).toBe('bills/legiscan-9001/texts/5001.pdf')
+    expect(r!.mime).toBe('application/pdf')
+    expect(warn.mock.calls.map(c => String(c[0])).join('\n')).toMatch(/not a bill.*<html>/)
+    warn.mockRestore()
+  })
+
+  // Instances refetch a bill only when its updated_at moved, and read a text's type from the row, so a refetch that
+  // changes the type has to move it, or the instance keeps calling HTML a PDF (or the reverse).
+  describe('a refetch that changes a stored text\'s type', () => {
+    const STALE = '2020-01-01 00:00:00'
+    const backdate = () => env.DB.prepare('UPDATE bills SET updated_at = ? WHERE bill_id = 9001').bind(STALE).run()
+    const updatedAt = async () => (await env.DB.prepare('SELECT updated_at FROM bills WHERE bill_id = 9001').first<{ updated_at: string }>())!.updated_at
+    const warnQuiet = () => vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    it('moves updated_at and the type, and deletes the old object, when a forced skipFetch refetch turns a PDF into HTML', async () => {
+      const db = drizzle(env.DB, { schema })
+      const warn = warnQuiet()
+      answers(noXml)
+      await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+      const oldKey = (await row(db))!.r2Key!
+      expect(oldKey).toMatch(/\.pdf$/)
+      await backdate()
+
+      answers(xmlOk)
+      await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceTextRefetch: true }), makeEnv(), db)
+
+      expect((await row(db))!.mime).toBe('text/html')
+      expect(await updatedAt()).not.toBe(STALE)
+      expect(await env.BILLS_BUCKET.get(oldKey)).toBeNull()
+      warn.mockRestore()
+    })
+
+    it('moves updated_at and the type, and deletes the old object, when a forced skipFetch refetch turns HTML back into a PDF', async () => {
+      const db = drizzle(env.DB, { schema })
+      const warn = warnQuiet()
+      answers(xmlOk)
+      await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+      const oldKey = (await row(db))!.r2Key!
+      expect(oldKey).toMatch(/\.html$/)
+      await backdate()
+
+      answers(noXml)
+      await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceTextRefetch: true }), makeEnv(), db)
+
+      expect((await row(db))!.mime).toBe('application/pdf')
+      expect(await updatedAt()).not.toBe(STALE)
+      expect(await env.BILLS_BUCKET.get(oldKey)).toBeNull()
+      warn.mockRestore()
+    })
+
+    it('moves updated_at when a forced full ingest converts the text', async () => {
+      const db = drizzle(env.DB, { schema })
+      const warn = warnQuiet()
+      answers(noXml)
+      await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+      const oldKey = (await row(db))!.r2Key!
+      await backdate()
+
+      answers(xmlOk)
+      await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, { ...ingestOpts, forceTextRefetch: true })
+
+      expect((await row(db))!.mime).toBe('text/html')
+      expect(await updatedAt()).not.toBe(STALE)
+      expect(await env.BILLS_BUCKET.get(oldKey)).toBeNull()
+      warn.mockRestore()
+    })
+
+    it('leaves updated_at alone when a forced refetch stores the same type again', async () => {
+      const db = drizzle(env.DB, { schema })
+      const warn = warnQuiet()
+      answers(noXml)
+      await ingestMeasure(govBill(), getProvider('govinfo'), makeEnv(), db, ingestOpts)
+      await backdate()
+
+      await processIngestorQueue(makeBatch(9001, { skipFetch: true, forceTextRefetch: true }), makeEnv(), db)
+
+      expect((await row(db))!.mime).toBe('application/pdf')
+      expect(await updatedAt()).toBe(STALE)
+      warn.mockRestore()
+    })
+  })
+
+  it('asks GovInfo for XML only, never for another provider\'s text', async () => {
+    const db = drizzle(env.DB, { schema })
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue(new Response('<html>doc</html>', { status: 200, headers: { 'content-type': 'text/html' } }))
+    const text = { ...govText, mime: 'text/html', state_link: 'https://docs.legis.wi.gov/ab99.html', doc_id: 5002 }
+    await ingestMeasure(buildFixtureBill({ texts: [text], votes: [], amendments: [], supplements: [], sasts: [] }), getProvider('legiscan'), makeEnv(), db, ingestOpts)
+
+    expect(asked()).toEqual(['https://docs.legis.wi.gov/ab99.html'])
   })
 })

@@ -32,6 +32,9 @@ async function seedBill(billId: number, opts: {
   fetchRequestedAt?: string | null
   detailHash?: string | null
   linked?: boolean
+  carriedFrom?: string | null
+  carriedWaits?: number | null
+  provider?: string
   textsFetchedAt?: string | null
   texts?: Array<{ r2Key?: string | null; attemptedAt?: string | null; stateLink?: string | null }>
 } = {}) {
@@ -39,6 +42,9 @@ async function seedBill(billId: number, opts: {
     billId, sessionId: 1, state: 'WI', stateId: 0, billNumber: `AB${billId}`, title: `Bill ${billId}`,
     changeHash: 'h', detailHash: opts.detailHash === undefined ? 'h' : opts.detailHash, status: 1,
     textsFetchedAt: opts.textsFetchedAt === undefined ? HOURS_AGO(5) : opts.textsFetchedAt,
+    carriedFrom: opts.carriedFrom ?? null,
+    carriedWaits: opts.carriedWaits ?? null,
+    ...(opts.provider ? { provider: opts.provider } : {}),
   })
   if (opts.linked !== false) {
     await db().insert(schema.billTenants).values({
@@ -70,7 +76,7 @@ describe('queueMissingTexts', () => {
   it('queues a tracked bill whose text was never attempted, to download it without a getBill call', async () => {
     await seedBill(1012)
     const { messages, result } = await run()
-    expect(messages).toEqual([{ billId: 1012, forceMetadata: true, skipFetch: true }])
+    expect(messages).toEqual([{ billId: 1012, forceMetadata: true, skipFetch: true, docIds: [10120] }])
     expect(result).toEqual({ queued: 1 })
   })
 
@@ -103,12 +109,41 @@ describe('queueMissingTexts', () => {
   it('queues a lead an instance reads without tracking it, while its request is recent', async () => {
     // A companion group's lead: the instance shows its text on the tracked bill's page.
     await seedBill(16, { matchType: null, fetchRequestedAt: HOURS_AGO(2) })
-    expect((await run()).messages).toEqual([{ billId: 16, forceMetadata: true, skipFetch: true }])
+    expect((await run()).messages).toEqual([{ billId: 16, forceMetadata: true, skipFetch: true, docIds: [160] }])
   })
 
   it('leaves out a lead whose request has lapsed', async () => {
     await seedBill(17, { matchType: null, fetchRequestedAt: HOURS_AGO(24 * 100) })
     expect((await run()).messages).toEqual([])
+  })
+
+  it('leaves out a moved bill whose texts are the previous provider\'s, until its first ingest replaces them (#1089)', async () => {
+    // A cutover keeps the old provider's texts on a bill until the new provider's first ingest of it. Queuing it
+    // would download them through the new provider, with the old provider's links and ids.
+    await seedBill(20, { carriedFrom: 'legiscan', provider: 'lims' })
+    await seedBill(21, { carriedFrom: 'legiscan', provider: 'lims', matchType: null, fetchRequestedAt: HOURS_AGO(2) })
+    const { messages, sendBatch } = await run()
+    expect(messages).toEqual([])
+    expect(sendBatch).not.toHaveBeenCalled()
+    // Nor does the sweep stamp them as attempted, which the first ingest would find.
+    const rows = await db().select().from(schema.billTexts).all()
+    expect(rows.map(r => r.fetchAttemptedAt)).toEqual([null, null])
+  })
+
+  it('queues a bill an undo moved back to the provider that wrote its texts', async () => {
+    // provider and carried_from are both LegiScan: the texts are its own.
+    await seedBill(23, { carriedFrom: 'legiscan', provider: 'legiscan' })
+    expect((await run()).messages.map(m => m.billId)).toEqual([23])
+  })
+
+  it('queues a bill whose first ingest wrote its texts and waits for a calendar', async () => {
+    await seedBill(24, { carriedFrom: 'legiscan', provider: 'lims', carriedWaits: 1 })
+    expect((await run()).messages.map(m => m.billId)).toEqual([24])
+  })
+
+  it('queues the bill once its first ingest has cleared carried_from, for a text that ingest left undownloaded', async () => {
+    await seedBill(22, { carriedFrom: null })
+    expect((await run()).messages.map(m => m.billId)).toEqual([22])
   })
 
   it('leaves out a text with no state link, which nothing can download', async () => {
@@ -218,11 +253,30 @@ describe('queueMissingTexts', () => {
     expect(texts.every(t => t.fetchAttemptedAt !== null)).toBe(true)
   })
 
+  it('names only the texts it picked, leaving a failed sibling out of the message', async () => {
+    // A (doc 300) already failed and recorded its error; B (doc 301) is new.
+    await seedBill(30, { texts: [{ attemptedAt: HOURS_AGO(30) }, {}] })
+    expect((await run()).messages).toEqual([{ billId: 30, forceMetadata: true, skipFetch: true, docIds: [301] }])
+  })
+
+  it('names each bill its own texts, not another bill\'s, and leaves out a stored sibling', async () => {
+    await seedBill(31, { texts: [{}, { r2Key: 'bills/legiscan-31/texts/311.pdf' }, {}] })
+    await seedBill(32, { texts: [{}] })
+    const byBill = Object.fromEntries((await run()).messages.map(m => [m.billId, [...m.docIds].sort()]))
+    expect(byBill).toEqual({ 31: [310, 312], 32: [320] })
+  })
+
+  it('names every text of a bill with more than one D1 statement can bind', async () => {
+    await seedBill(33, { texts: Array.from({ length: 120 }, () => ({})) })
+    const [msg] = (await run()).messages
+    expect([...msg.docIds].sort((a, b) => a - b)).toEqual(Array.from({ length: 120 }, (_, i) => 330 + i))
+  })
+
   it('queues one bill once when several instances track it', async () => {
     await seedBill(12)
     await db().insert(schema.tenants).values({ tenantId: 'other', name: 'other', active: true, stateCoverage: '["WI"]' })
     await db().insert(schema.billTenants).values({ billId: 12, tenantId: 'other', matchType: 'keyword' })
-    expect((await run()).messages).toEqual([{ billId: 12, forceMetadata: true, skipFetch: true }])
+    expect((await run()).messages).toEqual([{ billId: 12, forceMetadata: true, skipFetch: true, docIds: [120] }])
   })
 
   it(`queues at most ${MISSING_TEXTS_PER_RUN} bills a run, the rest on later runs`, async () => {
@@ -257,7 +311,7 @@ describe('the hourly tick', () => {
 
   it('queues the missing texts on the hourly cron', async () => {
     await seedBill(1012)
-    expect(await tick('0 * * * *')).toEqual([{ billId: 1012, forceMetadata: true, skipFetch: true }])
+    expect(await tick('0 * * * *')).toEqual([{ billId: 1012, forceMetadata: true, skipFetch: true, docIds: [10120] }])
   })
 
   it('leaves them to the hourly cron on the engagement pull tick', async () => {
