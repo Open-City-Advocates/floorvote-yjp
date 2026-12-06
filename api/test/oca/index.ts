@@ -44,3 +44,12 @@ export const OCA_DEMO_EXPECTED_OFFSETS: Record<string, Record<string, number>> =
     'dcyj-event-past-1': -12, 'dcyj-event-past-2': -31,
   },
 }
+
+/**
+ * The fork's files that read central, for test/routes/demoDateCentralReads.test.ts's
+ * READERS, each with why no route it serves carries a dated entry past a demo date.
+ */
+export const OCA_CENTRAL_READERS: Record<string, string> = {
+  'oca/deepAnalysis.ts': 'Deep analyses and hearing briefs, which a demo denies (OCA_DEMO_DENIED). Its text and rich-batch reads take upstream\'s cuts.',
+  'oca/directoryApi.ts': 'The Council directory: a roster, not the legislative record (OCA_CENTRAL_READS in src/oca/centralReads.ts).',
+}

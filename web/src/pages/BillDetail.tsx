@@ -711,6 +711,12 @@ function draftSaveStyle(disabled: boolean): React.CSSProperties {
 }
 const DRAFT_CANCEL_STYLE: React.CSSProperties = { fontSize: fontSize.sm, color: color.textMuted, background: 'none', border: 'none', cursor: 'pointer', padding: '4px 6px' }
 
+/** The bills list the visitor came from, or null when there is none or storage is blocked
+ *  (a re-render after storage is blocked, such as one an OCA panel's fetch causes, must not throw). */
+function lastBillsUrl(): string | null {
+  try { return sessionStorage.getItem('lastBillsUrl') } catch { return null }
+}
+
 export function BillDetail() {
   const { billId, state: stateParam, sessionSlug: slugParam, billNumber: billNumberParam } = useParams<{ billId?: string; state?: string; sessionSlug?: string; billNumber?: string }>()
   const navigate = useNavigate()
@@ -3594,7 +3600,7 @@ export function BillDetail() {
 
       {/* Footer */}
       <div style={{ padding: '12px 0', borderTop: `1px solid ${color.borderDefault}` }}>
-        <Link to={sessionStorage.getItem('lastBillsUrl') ?? '/bills'} style={{ fontSize: fontSize.sm, color: color.linkBlue, textDecoration: 'none' }}>← Back to bills</Link>
+        <Link to={lastBillsUrl() ?? '/bills'} style={{ fontSize: fontSize.sm, color: color.linkBlue, textDecoration: 'none' }}>← Back to bills</Link>
       </div>
 
       {groupWithOpen && (

@@ -26,6 +26,8 @@
  * now and then are the same. And when a referral was cut, the pending
  * committee becomes that of the last referral kept, or none.
  */
+
+import { OCA_CENTRAL_READS } from '../oca/centralReads' // OCA fork hook
 export const DEMO_HEARING_WINDOW_DAYS = 30
 
 type Cut =
@@ -84,6 +86,7 @@ export const CENTRAL_READS: readonly CentralRead[] = [
   { method: 'GET', path: '/admin/superadmin/check', cut: 'none', why: 'Whether an email is a superadmin. No legislative data.' },
   { method: 'GET', path: '/admin/superadmin/emails', cut: 'none', why: 'The operator\'s superadmin emails. No legislative data.' },
   { method: 'POST', path: '/admin/superadmin/profile', cut: 'none', why: 'A write. The answer is a superadmin\'s profile.' },
+  ...OCA_CENTRAL_READS, // OCA fork hook: the fork's own central reads
 ]
 
 /**

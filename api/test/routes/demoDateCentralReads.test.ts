@@ -5,6 +5,7 @@ import { getDb } from '../../src/db/client'
 import { associationConfig } from '../../src/db/schema'
 import { processCentralNotification } from '../../src/queue/processor'
 import { syncBodyEvents } from '../../src/lib/bodyEvents'
+import { OCA_CENTRAL_READERS } from '../oca' // OCA fork hook
 import { AMENDMENTS, centralAnswer, centralBill, DEMO_DATE, LAST_HEARING_DAY, SUPPLEMENTS } from '../fixtures/centralBothSides'
 
 // What an instance's routes serve of central's data, on a dated demo and on
@@ -189,6 +190,7 @@ describe('every route that serves central data', () => {
     'routes/billsApi/draftRoutes.ts': 'A write (promoting a bill), and the current session\'s years for a draft. No dated entry.',
     'cron/sync.ts': 'A write: registers the instance.',
     'index.ts': 'A write: registers the instance.',
+    ...OCA_CENTRAL_READERS, // OCA fork hook: the fork's own readers
   }
 
   it('is listed here, with the reads behind it', () => {
